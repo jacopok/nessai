@@ -407,7 +407,22 @@ class ImportanceNestedSampler(BaseNestedSampler):
         meta-proposal). At most ``min_training_ess_max_retrains`` new levels
         per threshold, then the top-ups continue as without it.
     min_training_ess_max_retrains
-        See ``min_training_ess_retrain_after``.
+        See ``min_training_ess_retrain_after``. None: no limit (with
+        ``min_training_ess_retrain_rule="measured"``).
+    min_training_ess_retrain_rule
+        When a stalled level is retrained. ``"fixed"`` (default): after
+        every ``min_training_ess_retrain_after`` top-ups, up to
+        ``min_training_ess_max_retrains`` times per threshold.
+        ``"measured"``: after every block of
+        ``min_training_ess_retrain_after`` top-ups the first retrain at a
+        threshold is always made; later ones only while the last retrain
+        raised the ESS faster (per second of wall time, measured above the
+        threshold it was meant to reach, since the new level moves the next
+        one) than the last block of top-ups did; otherwise the top-ups
+        continue and the comparison is repeated after the next block. A
+        retrain that gained less than 2% of ``min_training_ess`` makes the
+        next one cold (a fresh copy of the untrained proposal instead of
+        the stalled level's flow).
     min_training_ess_top_up
         Which level each top-up batch of ``min_training_ess`` draws from.
         ``"latest"`` (default): the latest level. ``"ess_gain"``: the level
@@ -536,7 +551,8 @@ class ImportanceNestedSampler(BaseNestedSampler):
         min_training_ess: Optional[float] = None,
         min_training_ess_max_batches: int = 10,
         min_training_ess_retrain_after: Optional[int] = None,
-        min_training_ess_max_retrains: int = 3,
+        min_training_ess_max_retrains: Optional[int] = 3,
+        min_training_ess_retrain_rule: str = "fixed",
         min_training_ess_top_up: str = "latest",
         training_max_samples: Optional[int] = None,
         training_accept_power: float = 1.0,
@@ -618,7 +634,27 @@ class ImportanceNestedSampler(BaseNestedSampler):
             if min_training_ess_retrain_after is None
             else int(min_training_ess_retrain_after)
         )
-        self.min_training_ess_max_retrains = int(min_training_ess_max_retrains)
+        self.min_training_ess_max_retrains = (
+            None
+            if min_training_ess_max_retrains is None
+            else int(min_training_ess_max_retrains)
+        )
+        if min_training_ess_retrain_rule not in ("fixed", "measured"):
+            raise ValueError(
+                "min_training_ess_retrain_rule must be 'fixed' or 'measured'"
+            )
+        if (
+            min_training_ess_retrain_rule == "fixed"
+            and self.min_training_ess_max_retrains is None
+        ):
+            raise ValueError(
+                "min_training_ess_max_retrains=None needs "
+                "min_training_ess_retrain_rule='measured'"
+            )
+        self.min_training_ess_retrain_rule = min_training_ess_retrain_rule
+        self._retrain_pending = None
+        self._last_retrain = None
+        self._next_level_cold = False
         if min_training_ess_top_up not in ("latest", "ess_gain"):
             raise ValueError(
                 "min_training_ess_top_up must be 'latest' or 'ess_gain'"
@@ -1415,26 +1451,44 @@ class ImportanceNestedSampler(BaseNestedSampler):
         current = self.log_likelihood_threshold
         if getattr(self, "_retrain_threshold", None) != current:
             self._retrain_threshold, self._retrain_count = current, 0
+            self._retrain_pending = self._last_retrain = None
+        self._measure_retrain(current)
+        block_start = (ess, st)
         while ess < target and k < self.min_training_ess_max_batches:
             if (
                 retrain_after is not None
                 and k >= retrain_after
                 and level >= 0
-                and self._retrain_count
-                < getattr(self, "min_training_ess_max_retrains", 3)
             ):
-                self._retrain_count += 1
-                self.history.setdefault("retrains", []).append(
-                    (self.iteration, level, float(current), float(ess), k)
+                retrain, cold, why = self._retrain_decision(
+                    k, ess, block_start, retrain_after
                 )
-                logger.info(
-                    f"Level {level} stalled (training ESS {ess:.0f} / "
-                    f"{target:.0f} above logL {threshold:.3f} after {k} "
-                    f"top-up(s)): a new level at the same threshold logL "
-                    f"{current:.3f} (retrain {self._retrain_count} / "
-                    f"{self.min_training_ess_max_retrains})"
-                )
-                return current
+                if retrain:
+                    self._retrain_count += 1
+                    self.history.setdefault("retrains", []).append(
+                        (self.iteration, level, float(current), float(ess), k)
+                    )
+                    self._retrain_pending = dict(
+                        threshold=float(threshold),
+                        ess=float(ess),
+                        start=datetime.datetime.now(),
+                        cold=bool(cold),
+                    )
+                    self._next_level_cold = bool(cold)
+                    cap = getattr(self, "min_training_ess_max_retrains", 3)
+                    logger.info(
+                        f"Level {level} stalled (training ESS {ess:.0f} / "
+                        f"{target:.0f} above logL {threshold:.3f} after {k} "
+                        f"top-up(s)): a new {'cold ' if cold else ''}level at "
+                        f"the same threshold logL {current:.3f} (retrain "
+                        f"{self._retrain_count} / "
+                        f"{'-' if cap is None else cap}{why})"
+                    )
+                    return current
+                if why:
+                    logger.info(f"Level {level}: no retrain{why}")
+                if k % retrain_after == 0:
+                    block_start = (ess, datetime.datetime.now())
             source = self._choose_top_up_level(threshold)
             self.top_up_level(self.nlive, source)
             self._thin_level(threshold, source)
@@ -1471,6 +1525,55 @@ class ImportanceNestedSampler(BaseNestedSampler):
             else:
                 logger.info(msg)
         return threshold
+
+    def _measure_retrain(self, current: float) -> None:
+        """The ESS gain of the retrain made at the last call (above the
+        threshold it was meant to reach) and its rate per second, from the
+        retrain's decision to now (training, the new level's draw)."""
+        pending = getattr(self, "_retrain_pending", None)
+        if pending is None:
+            return
+        self._retrain_pending = None
+        if getattr(self, "_retrain_threshold", None) != current:
+            return
+        gain = self.training_ess(pending["threshold"]) - pending["ess"]
+        dt = max(
+            (datetime.datetime.now() - pending["start"]).total_seconds(), 1e-3
+        )
+        self._last_retrain = dict(gain=float(gain), rate=float(gain / dt))
+        self.history.setdefault("retrain_gains", []).append(
+            (self.iteration, float(gain), float(dt), int(pending["cold"]))
+        )
+        logger.info(
+            f"Retrain {'(cold) ' if pending['cold'] else ''}gained "
+            f"{gain:+.0f} training ESS above logL {pending['threshold']:.3f} "
+            f"in {dt:.0f} s ({60 * gain / dt:+.1f} / min)"
+        )
+
+    def _retrain_decision(self, k, ess, block_start, retrain_after):
+        """(retrain, cold, reason) after ``k`` top-ups at this threshold;
+        see ``min_training_ess_retrain_rule``."""
+        cap = getattr(self, "min_training_ess_max_retrains", 3)
+        if cap is not None and self._retrain_count >= cap:
+            return False, False, ""
+        if getattr(self, "min_training_ess_retrain_rule", "fixed") == "fixed":
+            return True, False, ""
+        if k % retrain_after:
+            return False, False, ""
+        last = getattr(self, "_last_retrain", None)
+        if self._retrain_count == 0 or last is None:
+            return True, False, ""
+        ess0, t0 = block_start
+        dt = max((datetime.datetime.now() - t0).total_seconds(), 1e-3)
+        top_rate = (ess - ess0) / dt
+        why = (
+            f"; last retrain {60 * last['rate']:+.1f} / min, top-ups "
+            f"{60 * top_rate:+.1f} / min"
+        )
+        if last["rate"] <= top_rate:
+            return False, False, why
+        cold = last["gain"] < 0.02 * self.min_training_ess
+        return True, cold, why
 
     def _scale_threshold_step(self, samples: np.ndarray, n: int) -> int:
         """``n`` (points below the next threshold, ``samples`` sorted by
@@ -1617,6 +1720,9 @@ class ImportanceNestedSampler(BaseNestedSampler):
                 all_samples=self.training_samples.samples,
                 log_likelihood_threshold=self.log_likelihood_threshold,
             )
+        if getattr(self, "_next_level_cold", False):
+            extra["cold"] = True
+            self._next_level_cold = False
         self.proposal.train(
             self.current_training_samples,
             plot=self.plot_training_data,

@@ -337,15 +337,18 @@ class LevelFlowProposal(Proposal):
         plot: bool = False,
         output: Optional[str] = None,
         weights: Optional[np.ndarray] = None,
+        cold: bool = False,
         **kwargs,
     ) -> None:
         """Add a level trained on ``samples`` (unit hypercube), weighted by
-        ``weights`` or, with ``weighted_training``, by their ``logW``."""
+        ``weights`` or, with ``weighted_training``, by their ``logW``;
+        ``cold``: from a fresh copy of the untrained proposal whatever
+        ``reset_flow`` says."""
         self.level_count += 1
         self._weights[self.level_count] = np.nan
         output = self.output if output is None else output
         level_output = os.path.join(output, f"level_{self.level_count}", "")
-        cold = self._cold()
+        cold = bool(cold) or self._cold()
         prop = self._copy(
             self.template if cold else self.levels[-1], level_output
         )

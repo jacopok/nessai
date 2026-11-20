@@ -834,3 +834,149 @@ def test_resume_of_a_checkpoint_without_top_up_levels_saves(tmp_path):
     resumed.run(plot=False, save=True)
     assert (tmp_path / "result.hdf5").exists()
     assert all(len(t) == 3 for t in resumed.ns.history["top_ups"])
+
+
+def _decider(rule="measured", count=1, cap=None, last=None):
+    """A bare ImportanceNestedSampler carrying only the retrain state."""
+    from nessai.samplers.importancesampler import ImportanceNestedSampler
+
+    ns = object.__new__(ImportanceNestedSampler)
+    ns.min_training_ess = 800.0
+    ns.min_training_ess_retrain_rule = rule
+    ns.min_training_ess_max_retrains = cap
+    ns._retrain_count = count
+    ns._last_retrain = last
+    return ns
+
+
+def test_measured_retrain_decision():
+    """The measured rule: the first retrain at a threshold is always made,
+    later ones only at block ends and while the last retrain raised the ESS
+    faster than the top-ups; a retrain gaining under 2% of the target makes
+    the next one cold; the cap still holds."""
+    import datetime
+
+    then = datetime.datetime.now() - datetime.timedelta(seconds=100)
+    # top-ups: +10 ESS in 100 s = 0.1 / s
+    block = (500.0, then)
+    assert _decider(count=0)._retrain_decision(3, 510.0, block, 3)[:2] == (
+        True,
+        False,
+    )
+    good = dict(gain=60.0, rate=0.5)
+    assert _decider(last=good)._retrain_decision(3, 510.0, block, 3)[:2] == (
+        True,
+        False,
+    )
+    # mid-block: no decision
+    assert not _decider(last=good)._retrain_decision(4, 510.0, block, 3)[0]
+    slow = dict(gain=5.0, rate=0.01)
+    retrain, _, why = _decider(last=slow)._retrain_decision(
+        6, 510.0, block, 3
+    )
+    assert not retrain and "top-ups" in why
+    # a fast but tiny gain (< 16 = 2% of 800): retrain, cold
+    tiny = dict(gain=10.0, rate=1.0)
+    assert _decider(last=tiny)._retrain_decision(3, 510.0, block, 3)[:2] == (
+        True,
+        True,
+    )
+    assert not _decider(cap=1, last=good)._retrain_decision(
+        3, 510.0, block, 3
+    )[0]
+    # the fixed rule: every call past retrain_after, up to the cap
+    assert _decider("fixed", cap=3)._retrain_decision(4, 510.0, block, 3)[0]
+    assert not _decider("fixed", count=3, cap=3)._retrain_decision(
+        3, 510.0, block, 3
+    )[0]
+
+
+def test_measured_retrains_run_and_save(tmp_path, caplog):
+    """With a target the levels cannot reach in a few batches, the measured
+    rule retrains, measures each retrain's gain (history retrain_gains) and
+    the run saves its history."""
+    import logging
+
+    caplog.set_level(logging.INFO)
+    fs = _ess_gain_sampler(
+        tmp_path,
+        min_training_ess=2500,
+        min_training_ess_max_batches=8,
+        min_training_ess_retrain_after=1,
+        min_training_ess_max_retrains=None,
+        min_training_ess_retrain_rule="measured",
+        level_max_samples=4000,
+        max_iteration=6,
+    )
+    fs.run(plot=False, save=True)
+    gains = fs.ns.history.get("retrain_gains", [])
+    assert gains, caplog.text
+    assert all(len(g) == 4 for g in gains)
+    assert "Retrain " in caplog.text and "gained" in caplog.text
+    assert (tmp_path / "result.hdf5").exists()
+
+
+def test_cold_retrain_trains_from_the_template(tmp_path, monkeypatch, caplog):
+    """A retrain decided cold trains its level from a fresh copy of the
+    untrained proposal."""
+    import logging
+
+    from nessai.samplers.importancesampler import ImportanceNestedSampler
+
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(
+        ImportanceNestedSampler,
+        "_retrain_decision",
+        lambda self, k, ess, block, after: (True, True, " (forced)"),
+    )
+    fs = _ess_gain_sampler(
+        tmp_path,
+        min_training_ess=2500,
+        min_training_ess_max_batches=4,
+        min_training_ess_retrain_after=1,
+        min_training_ess_max_retrains=1,
+        min_training_ess_retrain_rule="measured",
+        level_max_samples=4000,
+        max_iteration=5,
+    )
+    fs.run(plot=False, save=False)
+    assert "a new cold level" in caplog.text
+    cold_levels = [
+        line for line in caplog.text.splitlines() if ": cold," in line
+    ]
+    # level 0 and the forced cold retrain(s)
+    assert len(cold_levels) >= 2, caplog.text
+
+
+def test_retrain_rule_is_validated(tmp_path):
+    with pytest.raises(ValueError, match="min_training_ess_retrain_rule"):
+        _ess_gain_sampler(tmp_path, min_training_ess_retrain_rule="always")
+    with pytest.raises(ValueError, match="needs"):
+        _ess_gain_sampler(tmp_path, min_training_ess_max_retrains=None)
+
+
+def test_resume_takes_the_retrain_rule(tmp_path, caplog):
+    """A resumed sampler takes the retrain rule and the retrain cap (None:
+    no cap) from the call."""
+    import logging
+
+    caplog.set_level(logging.INFO)
+    kwargs = dict(
+        min_training_ess_retrain_after=3,
+        checkpointing=True,
+        checkpoint_on_iteration=True,
+        checkpoint_interval=1,
+        max_iteration=2,
+    )
+    fs = _ess_gain_sampler(tmp_path, **kwargs)
+    fs.run(plot=False, save=False)
+    kwargs.update(
+        min_training_ess_retrain_rule="measured",
+        min_training_ess_max_retrains=None,
+        max_iteration=4,
+    )
+    resumed = _ess_gain_sampler(tmp_path, resume=True, **kwargs)
+    assert resumed.ns.min_training_ess_retrain_rule == "measured"
+    assert resumed.ns.min_training_ess_max_retrains is None
+    assert "min_training_ess_retrain_rule fixed -> measured" in caplog.text
+    resumed.run(plot=False, save=False)

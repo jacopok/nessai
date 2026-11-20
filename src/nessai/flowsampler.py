@@ -212,14 +212,25 @@ class FlowSampler:
 
     #: sampler options this call sets on a resumed sampler: they only steer
     #: what the sampler does next, never what it has already done
-    RESUME_OVERRIDES = {"min_training_ess_top_up": ("latest", "ess_gain")}
+    #: sampler options a resume takes from the new kwargs (allowed values;
+    #: "int-or-none": a non-negative int or None)
+    RESUME_OVERRIDES = {
+        "min_training_ess_top_up": ("latest", "ess_gain"),
+        "min_training_ess_retrain_rule": ("fixed", "measured"),
+        "min_training_ess_max_retrains": "int-or-none",
+    }
 
     def _apply_resume_overrides(self, kwargs):
         for key, allowed in self.RESUME_OVERRIDES.items():
-            value = kwargs.get(key)
-            if value is None or not hasattr(self.ns, "min_training_ess"):
+            if key not in kwargs or not hasattr(self.ns, "min_training_ess"):
                 continue
-            if value not in allowed:
+            value = kwargs[key]
+            if allowed == "int-or-none":
+                if value is not None and not (
+                    isinstance(value, int) and value >= 0
+                ):
+                    raise ValueError(f"{key} must be a non-negative int or None")
+            elif value not in allowed:
                 raise ValueError(f"{key} must be one of {allowed}")
             old = getattr(self.ns, key, None)
             if old != value:
