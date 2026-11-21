@@ -84,6 +84,10 @@ class OrderedSamples:
         self.save_log_q = save_log_q
         # log 1/p of each sample, p its survival probability under thinning
         self.log_r = None
+        # the training round each sample was drawn in: the number of levels
+        # trained before it was drawn (``training_fresh_only``)
+        self.rounds = None
+        self.current_round = 0
 
     @property
     def thinned(self) -> bool:
@@ -125,6 +129,8 @@ class OrderedSamples:
         self.samples = self.samples[keep]
         self.log_q = self.log_q[keep]
         self.log_r = self.log_r[keep] - log_p[keep]
+        if getattr(self, "rounds", None) is not None:
+            self.rounds = self.rounds[keep]
         self.samples["logU"] -= log_p[keep]
         self.samples["logW"] -= log_p[keep]
 
@@ -184,12 +190,21 @@ class OrderedSamples:
         self.samples, self.log_q = self.sort_samples(samples, log_q)
         self.live_points_indices = np.arange(self.samples.size, dtype=int)
         self.log_r = np.zeros(self.samples.size)
+        self.rounds = np.full(
+            self.samples.size, getattr(self, "current_round", 0), dtype=int
+        )
 
     def add_samples(self, samples: np.ndarray, log_q: np.ndarray) -> None:
         """Add samples the existing samples"""
         # Insert samples into existing samples
         samples, log_q = self.sort_samples(samples, log_q)
         indices = np.searchsorted(self.samples["logL"], samples["logL"])
+        if getattr(self, "rounds", None) is None:
+            # a collection from before draw rounds were kept: all round 0
+            self.rounds = np.zeros(self.samples.size, dtype=int)
+        self.rounds = np.insert(
+            self.rounds, indices, getattr(self, "current_round", 0)
+        )
         self.samples = np.insert(self.samples, indices, samples)
         self.log_q = np.insert(self.log_q, indices, log_q, axis=0)
         if getattr(self, "log_r", None) is not None:
@@ -464,6 +479,28 @@ class ImportanceNestedSampler(BaseNestedSampler):
         s_i in ``level_max_samples``: "weight" (w_i) or "capped"
         (w_i min(L_i, L*), which also drops the samples below the
         threshold L* by their posterior weight).
+    decision_samples
+        The samples the sampler's own quality decisions are made on: the
+        ESS test of ``min_training_ess``, the scores of
+        ``min_training_ess_top_up = "ess_gain"`` and the retrain rule's
+        measured gains. ``"training"`` (default): the training samples.
+        ``"iid"`` (needs ``draw_iid_live``): the i.i.d. samples, which no
+        level was trained on. The levels' flows fit their training samples
+        more closely than fresh draws of the same distribution (the flows'
+        tails generalise worse than their bulk), and the training samples
+        are reused by every later level above their threshold, so the
+        meta-proposal is inflated exactly there: an ESS measured on the
+        training samples overstates the coverage, and the decisions never
+        see the regions the levels miss, which only fresh draws reveal.
+    training_fresh_only
+        If true, each level is trained only on the training samples drawn
+        since the previous level was trained (in its training round),
+        weighted against the mixture of the levels they were drawn from in
+        that round (counts of draws, thinning included through ``logU``),
+        instead of every training sample above the threshold weighted
+        against the full meta-proposal. No sample then trains more than one
+        level. With ``min_training_ess`` (and ``decision_samples =
+        "training"``) the ESS test is made on that set.
     threshold_step_scale
         Fraction in (0, 1] of the threshold method's step in ln X taken at
         each level: the weighted fraction of the samples kept above the new
@@ -558,6 +595,8 @@ class ImportanceNestedSampler(BaseNestedSampler):
         training_accept_power: float = 1.0,
         level_max_samples: Optional[int] = None,
         level_thin_score: str = "weight",
+        decision_samples: str = "training",
+        training_fresh_only: bool = False,
         proposal_class: Optional[Union[str, type]] = None,
         proposal_kwargs: Optional[dict] = None,
         **kwargs: Any,
@@ -672,6 +711,14 @@ class ImportanceNestedSampler(BaseNestedSampler):
         if level_thin_score not in ("weight", "capped"):
             raise ValueError("level_thin_score must be 'weight' or 'capped'")
         self.level_thin_score = level_thin_score
+        if decision_samples not in ("training", "iid"):
+            raise ValueError("decision_samples must be 'training' or 'iid'")
+        if decision_samples == "iid" and not draw_iid_live:
+            raise ValueError("decision_samples='iid' needs draw_iid_live")
+        self.decision_samples = decision_samples
+        self.training_fresh_only = bool(training_fresh_only)
+        self.training_round = 0
+        self._round_start_counts = {}
         self.logX = 0.0
         self.log_likelihood_threshold = -np.inf
         self.logL_pre = -np.inf
@@ -1378,16 +1425,26 @@ class ImportanceNestedSampler(BaseNestedSampler):
         ``min_training_ess_top_up``): log sum_i w_i^2 rho_ij (2 - 1/r_i)
         over the training samples at or above ``threshold``; the largest
         lowers sum w^2, and so raises the ESS, the most."""
-        ts = self.training_samples
         levels = sorted(k for k in self.sample_counts if k >= 0)
+        fresh = getattr(self, "training_fresh_only", False)
+        ts = self.iid_samples if self._decision_iid() else self.training_samples
         if not levels or ts.samples is None or ts.log_q is None:
             return {}
-        above = ts.samples["logL"] >= threshold
-        if not above.any():
-            return {}
-        log_q = ts.log_q[above]
-        log_Q = self.proposal.compute_meta_proposal_from_log_q(log_q)
-        log_w = ts.samples["logW"][above]
+        if fresh and ts is self.training_samples:
+            # the next level's training set and its round mixture
+            rows, log_w, log_Q, _ = self._fresh_training(threshold)
+            if not len(rows):
+                return {}
+            above = np.zeros(ts.samples.size, dtype=bool)
+            above[rows] = True
+            log_q = ts.log_q[rows]
+        else:
+            above = ts.samples["logL"] >= threshold
+            if not above.any():
+                return {}
+            log_q = ts.log_q[above]
+            log_Q = self.proposal.compute_meta_proposal_from_log_q(log_q)
+            log_w = ts.samples["logW"][above]
         log_r = getattr(ts, "log_r", None)
         log_r = np.zeros(log_w.size) if log_r is None else log_r[above]
         base = 2 * log_w + np.log(2 - np.exp(-log_r))
@@ -1413,9 +1470,73 @@ class ImportanceNestedSampler(BaseNestedSampler):
             return latest
         return best
 
+    def _decision_iid(self) -> bool:
+        """Whether the quality decisions use the i.i.d. samples."""
+        return (
+            getattr(self, "decision_samples", "training") == "iid"
+            and self.draw_iid_live
+            and self.iid_samples is not None
+            and self.iid_samples.samples is not None
+        )
+
+    def _fresh_training(self, threshold: float):
+        """The training samples drawn in the current training round (since
+        the latest level was trained) at or above ``threshold``:
+        ``(rows, log_w, log_Q, levels)``, ``log_w = logU - log_Q`` with
+        ``log_Q`` the mixture of the levels drawn from in the round
+        (weights their draw counts), ``levels`` those levels."""
+        ts = self.training_samples
+        rounds = getattr(ts, "rounds", None)
+        if rounds is None:
+            rounds = np.zeros(ts.samples.size, dtype=int)
+        rnd = getattr(self, "training_round", 0)
+        rows = np.flatnonzero(
+            (rounds == rnd) & (ts.samples["logL"] >= threshold)
+        )
+        start = getattr(self, "_round_start_counts", None) or {}
+        counts = {
+            j: n - start.get(j, 0)
+            for j, n in self.sample_counts.items()
+            if n - start.get(j, 0) > 0
+        }
+        if not len(rows) or not counts:
+            return rows, np.empty(0), np.empty(0), list(counts)
+        levels = sorted(counts)
+        n = np.array([counts[j] for j in levels], dtype=float)
+        log_q = ts.log_q[rows][:, [j + 1 for j in levels]]
+        if np.isnan(log_q).any():
+            raise RuntimeError(
+                "training_fresh_only needs the ln q of every level drawn "
+                "from in the round at its samples (no partial mixture)"
+            )
+        log_Q = logsumexp(log_q, b=n / n.sum(), axis=1)
+        log_w = ts.samples["logU"][rows] - log_Q
+        return rows, log_w, log_Q, levels
+
+    def _expected_training_ess(self, log_w: np.ndarray) -> float:
+        """ESS of ``log_w``, the expected ESS once subsampled with
+        ``training_max_samples``."""
+        n_max = getattr(self, "training_max_samples", None)
+        if n_max is not None and log_w.size > n_max:
+            log_p = self._training_keep_log_prob(log_w, n_max)
+            return float(
+                np.exp(2 * logsumexp(log_w) - logsumexp(2 * log_w - log_p))
+            )
+        return effective_sample_size(log_w)
+
     def training_ess(self, threshold: float) -> float:
         """ESS of the live points at or above ``threshold``, the expected ESS
-        after subsampling with ``training_max_samples``."""
+        after subsampling with ``training_max_samples``; with
+        ``decision_samples = "iid"`` the ESS of the i.i.d. samples at or
+        above it, with ``training_fresh_only`` that of the next level's
+        training set (the round's samples, their round weights)."""
+        if self._decision_iid():
+            s = self.iid_samples.samples
+            log_w = s["logW"][s["logL"] >= threshold]
+            return effective_sample_size(log_w) if log_w.size else 0.0
+        if getattr(self, "training_fresh_only", False):
+            rows, log_w, _, _ = self._fresh_training(threshold)
+            return self._expected_training_ess(log_w) if len(rows) else 0.0
         samples = self.training_samples.samples
         if samples is None:
             return 0.0
@@ -1668,6 +1789,30 @@ class ImportanceNestedSampler(BaseNestedSampler):
             n_train:, :
         ].copy()
 
+        if getattr(self, "training_fresh_only", False):
+            rows, log_w, _, levels = self._fresh_training(
+                self.log_likelihood_threshold
+            )
+            if len(rows) >= self.min_samples:
+                self.current_training_samples = (
+                    self.training_samples.samples[rows].copy()
+                )
+                self.current_training_samples["logW"] = log_w
+                self.current_training_log_q = (
+                    self.training_samples.log_q[rows].copy()
+                )
+                logger.info(
+                    f"Training on the {len(rows)} samples of round "
+                    f"{self.training_round} (drawn from levels {levels}), "
+                    f"ESS {effective_sample_size(log_w):.0f}"
+                )
+            else:
+                logger.warning(
+                    f"Only {len(rows)} samples of round {self.training_round} "
+                    f"above the threshold (minimum {self.min_samples}): "
+                    "training on every sample above it"
+                )
+
         n_max = getattr(self, "training_max_samples", None)
         if n_max is not None and len(self.current_training_samples) > n_max:
             log_w = self.current_training_samples["logW"]
@@ -1729,6 +1874,12 @@ class ImportanceNestedSampler(BaseNestedSampler):
             weights=weights,
             **extra,
         )
+        # a new training round: the samples drawn from now on are fresh
+        self.training_round = getattr(self, "training_round", 0) + 1
+        self._round_start_counts = dict(getattr(self, "sample_counts", {}))
+        for ordered in (self.training_samples, getattr(self, "iid_samples", None)):
+            if ordered is not None:
+                ordered.current_round = self.training_round
         self.training_time += datetime.datetime.now() - st
 
     def draw_n_samples(self, n: int, **kwargs):
