@@ -811,7 +811,20 @@ class LevelFlowProposal(Proposal):
             return x
         x = x[np.isfinite(live_points_to_array(x, self.model.names)).all(1)]
         x["logP"] = self.model.batch_evaluate_log_prior(x)
-        return x[np.isfinite(x["logP"])]
+        x = x[np.isfinite(x["logP"])]
+        mask = self._region_mask(prop, x)
+        return x if mask is None else x[mask]
+
+    @staticmethod
+    def _region_mask(prop, x):
+        """The proposal's region (``prop.region_mask(x)``: a boolean mask of
+        the physical points ``x``), or None: a level of a proposal with one
+        draws inside it only, and its density is zero outside (e.g. a run
+        restricted to one cell of a group, whose draws are routed there)."""
+        fn = getattr(prop, "region_mask", None)
+        if fn is None or not len(x):
+            return None
+        return np.asarray(fn(x), dtype=bool)
 
     def _log_support_mass(self, prop, box=None, strict=True):
         """ln of the level's draws' share inside the prior support (and the
@@ -870,6 +883,9 @@ class LevelFlowProposal(Proposal):
                 lq = self._preimage_log_q(prop, xc, self._box(k))[:n]
             out[start : start + n] = np.where(np.isnan(lq), -np.inf, lq)
         inside = self.model.in_bounds(x)
+        mask = self._region_mask(prop, x)
+        if mask is not None:
+            inside = inside & mask
         out[~inside] = -np.inf
         return out - self.log_mass[k]
 

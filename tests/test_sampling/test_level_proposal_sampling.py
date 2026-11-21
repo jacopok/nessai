@@ -11,6 +11,7 @@ from scipy.stats import norm
 
 from nessai.flowsampler import FlowSampler
 from nessai.model import Model
+from nessai.proposal.flowproposal import FlowProposal
 from nessai.proposal.importance_levels import LevelFlowProposal
 
 
@@ -62,7 +63,8 @@ FLOW = dict(n_blocks=2, n_neurons=16)
 TRAINING = dict(max_epochs=200, patience=10)
 
 
-def _run(tmp_path, model, reparameterisations, seed=1234, **extra):
+def _run(tmp_path, model, reparameterisations, seed=1234,
+         flow_proposal_class="flowproposal", **extra):
     fs = FlowSampler(
         model,
         output=str(tmp_path),
@@ -74,7 +76,7 @@ def _run(tmp_path, model, reparameterisations, seed=1234, **extra):
         checkpointing=False,
         proposal_class="levels",
         proposal_kwargs=dict(
-            flow_proposal_class="flowproposal",
+            flow_proposal_class=flow_proposal_class,
             flow_config=FLOW,
             training_config=TRAINING,
             flow_proposal_kwargs=dict(
@@ -159,6 +161,59 @@ def test_level_proposal_drops_vanishing_prior_density(tmp_path):
     pts, log_q = fs.ns.proposal.draw(5000)
     assert np.isfinite(pts["logQ"]).all() and not np.isnan(log_q).any()
     assert (model.from_unit_hypercube(pts)["x0"] >= model.lo + 0.05).all()
+
+
+class HalfGaussian(UniformGaussian):
+    """The likelihood restricted to ``x0 >= mu0`` (half its mass): zero
+    outside, sloped below every point inside so that i-nessai's quantile
+    threshold has no plateau."""
+
+    def log_likelihood(self, x):
+        inside = x["x0"] >= self.mu[0]
+        out = np.asarray(super().log_likelihood(x), dtype=float)
+        return np.where(inside, out, -1e30 - 1e28 * (self.mu[0] - x["x0"]))
+
+    def log_evidence(self):
+        m = self.mu[0]
+        return super().log_evidence() + np.log(
+            (norm.cdf(self.hi - m) - 0.5)
+            / (norm.cdf(self.hi - m) - norm.cdf(self.lo - m))
+        )
+
+
+class HalfSpaceFlowProposal(FlowProposal):
+    """A FlowProposal with a region: its i-nessai levels draw inside
+    ``x0 >= 1`` only and have zero density outside."""
+
+    def region_mask(self, x):
+        return np.asarray(x["x0"]) >= 1.0
+
+
+@pytest.mark.slow_integration_test
+def test_level_proposal_region_mask(tmp_path):
+    """A proposal's region (``region_mask``): its levels' draws are inside
+    it, their densities zero outside and normalised, and the evidence of a
+    likelihood restricted to it is right."""
+    model = HalfGaussian([1.0, -2.0])
+    fs = _run(
+        tmp_path,
+        model,
+        {"x0": "z-score", "x1": "z-score"},
+        flow_proposal_class=HalfSpaceFlowProposal,
+    )
+    prop = fs.ns.proposal
+    assert isinstance(prop.levels[-1], HalfSpaceFlowProposal)
+    pts = prop._draw_level(len(prop.levels) - 1, 5000)
+    assert (model.from_unit_hypercube(pts)["x0"] >= 1.0).all()
+    u = model.sample_unit_hypercube(400_000)
+    log_q = prop._log_q_all(u)[:, 1:]
+    outside = model.from_unit_hypercube(u)["x0"] < 1.0
+    assert np.isneginf(log_q[outside]).all()
+    for k in range(min(2, log_q.shape[1])):
+        mass = np.exp(logsumexp(log_q[:, k]) - np.log(len(u)))
+        assert abs(mass - 1) < 0.05, (k, mass)
+    err = max(fs.log_evidence_error, 0.02)
+    assert abs(fs.log_evidence - model.log_evidence()) < 4 * err
 
 
 class _Interrupt(Exception):

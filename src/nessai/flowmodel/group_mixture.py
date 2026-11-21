@@ -2,6 +2,7 @@
 Discrete group-mixture flow extension for nessai.
 """
 
+import contextlib
 import copy
 import logging
 import math
@@ -279,6 +280,7 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         curvature_shear=None,
         mode_shift=None,
         curvature_shear_powers=None,
+        group_summed=False,
     ):
         super().__init__()
         self.base_flow = base_flow
@@ -531,6 +533,12 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         self.register_buffer(
             "_mode_shift", torch.zeros(group_size, num_features)
         )
+        self.group_summed = bool(group_summed)
+        if self.group_summed and self.mode_shift:
+            raise ValueError(
+                "group_summed needs one canonical density for every group "
+                "element: no mode_shift."
+            )
 
         # Optional symmetry of the base frame: an isometry ``h`` of the
         # base-frame coordinates ``t`` (with ``h`` of unit Jacobian) whose
@@ -1767,6 +1775,64 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
             ratio_max=float(ratio.max()),
         )
 
+    # Group-summed density (``group_summed``): the density of a point is the
+    # canonical density at its canonical representative alone, ``q(x) =
+    # q0(g_x^-1 x) |d(g_x^-1 x)/dx|``, without the element weights -- the
+    # mixture summed over the orbit, ``sum_g q_mix(g x)`` (the weights sum
+    # to one). It is the density of draws whose element is not drawn but
+    # follows from the canonical point: the ``cell_router``'s (the identity
+    # without one). A router that sends every canonical point to the one
+    # element mapping it into a fixed fundamental domain ``C`` of the same
+    # group (a group cell: a run restricted to one image) makes the draws
+    # cover ``C`` exactly once, so this is their exact density on ``C`` (the
+    # caller restricts it to ``C``): one flow, no element weights. Each
+    # density is then the same at every element, so no mode_shift.
+    #: plain class defaults (wrappers pickled before the option have neither)
+    group_summed = False
+    #: ``callable(canon [n, d]) -> [n]`` element of each canonical point
+    #: (-1: none, the point dropped), set by the proposal around its draws
+    cell_router = None
+    #: share of the last routed draws the router sent nowhere
+    _last_unrouted_fraction = 0.0
+
+    def _log_element_weight(self, modes):
+        """``log pi`` of the elements ``modes`` in the density (0 with
+        ``group_summed``)."""
+        w = self.proposal_weights[modes]
+        return torch.zeros_like(w) if self.group_summed else torch.log(w)
+
+    def _draw_modes(self, n):
+        """The group element of each of ``n`` draws, drawn before the base
+        point is destandardised (it sets the mode shift's centre); ``None``
+        with ``group_summed`` (see :meth:`_routed`)."""
+        if self.group_summed:
+            return None
+        return Categorical(probs=self.proposal_weights).sample((n,))
+
+    def _routed(self, canon, modes):
+        """``(modes, unrouted)``: ``modes`` as drawn, or with
+        ``group_summed`` the ``cell_router``'s element of each canonical
+        point (the identity without a router); ``unrouted`` marks the points
+        the router sends nowhere (``None`` if there are none)."""
+        if modes is not None:
+            return modes, None
+        n = canon.shape[0]
+        router = self.cell_router
+        if router is None or n == 0:
+            return torch.zeros(n, dtype=torch.long, device=canon.device), None
+        modes = torch.as_tensor(
+            router(canon), dtype=torch.long, device=canon.device
+        )
+        if modes.shape != (n,):
+            raise RuntimeError(
+                f"cell_router gave {tuple(modes.shape)} elements for {n} points"
+            )
+        bad = modes < 0
+        self._last_unrouted_fraction = float(bad.float().mean())
+        if not bool(bad.any()):
+            return modes, None
+        return modes.clamp_min(0), bad
+
     def _branch_log_probs(self, x, context=None):
         """Return ``base_lp(g_k^-1 x) + log pi_k`` for every group element: ``[K, B]``.
 
@@ -1780,7 +1846,10 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         pre, conj_logdet = self._preimages(x)
         # kept for :meth:`_assign_branch` on the same tensor (see there)
         self._branch_memo = (x, pre, None)
-        log_pi = torch.log(self.proposal_weights).unsqueeze(1).expand(k, b)
+        w = self.proposal_weights
+        log_pi = (
+            torch.zeros_like(w) if self.group_summed else torch.log(w)
+        ).unsqueeze(1).expand(k, b)
         flat_pre = pre.reshape(k * b, -1)
         flat_modes = torch.arange(k, device=x.device).repeat_interleave(b)
         flat_conj = conj_logdet.reshape(k * b)
@@ -1850,7 +1919,7 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
                 if failed > 10:
                     raise
                 continue
-            modes = Categorical(probs=self.proposal_weights).sample((m,))
+            modes = self._draw_modes(m)
             t = self._fold_symmetry(
                 self._fold_reflect(self._destandardise(u, modes))
             )
@@ -2022,7 +2091,7 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         """
         base_lp = self._base_log_prob(canon, modes, context=context)
         log_q = (
-            torch.log(self.proposal_weights[modes])
+            self._log_element_weight(modes)
             + base_lp
             + self._canon_log_det(modes)
             + conj_logdet
@@ -2084,19 +2153,20 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         if self._truncate:
             return self._sample_and_log_prob_truncated(num_samples, context)
         u = self._base_flow_sample(num_samples, context=context)
-        modes = Categorical(probs=self.proposal_weights).sample(
-            (num_samples,)
-        )
+        modes = self._draw_modes(num_samples)
         t = self._fold_symmetry(
             self._fold_reflect(self._destandardise(u, modes))
         )
         canon, _ = self._base_to_canon(t)
+        modes, unrouted = self._routed(canon, modes)
         x, fwd_logdet = self._apply_group_action(
             canon, modes, inverse=False
         )
         log_q = self._mixture_log_prob_from_canonical(
             canon, modes, x, -fwd_logdet, context
         )
+        if unrouted is not None:
+            log_q = log_q.masked_fill(unrouted, -float("inf"))
         return x, log_q
 
     def _sample_and_log_prob_truncated(self, num_samples, context=None):
@@ -2124,7 +2194,7 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
                 )
             n_draw = int(math.ceil(need / z_guess * 1.3)) + 32
             u = self._base_flow_sample(n_draw, context=context)
-            modes = Categorical(probs=self.proposal_weights).sample((n_draw,))
+            modes = self._draw_modes(n_draw)
             t = self._fold_symmetry(
                 self._fold_reflect(self._destandardise(u, modes))
             )
@@ -2134,7 +2204,15 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
             n_kept_tot += int(in_dom.sum())
             if not bool(in_dom.any()):
                 continue
-            canon_k, modes_k = canon[in_dom], modes[in_dom]
+            canon_k = canon[in_dom]
+            modes_k, unrouted = self._routed(
+                canon_k, None if modes is None else modes[in_dom]
+            )
+            if unrouted is not None:
+                # on a seam of the router's cell: measure zero
+                canon_k, modes_k = canon_k[~unrouted], modes_k[~unrouted]
+                if not canon_k.shape[0]:
+                    continue
             x, fwd_logdet = self._apply_group_action(
                 canon_k, modes_k, inverse=False
             )
@@ -2197,9 +2275,7 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         # Jacobian: the *physical* group action is assumed measure
         # preserving, and the prime-space conjugation Jacobian is carried in
         # ``fwd_logdet``.
-        modes = Categorical(probs=self.proposal_weights).sample(
-            (z.shape[0],)
-        )
+        modes = self._draw_modes(z.shape[0])
 
         u, _ = self.base_flow.inverse(self._distort_latent(z), context=context)
         if self.heavy_kernel is not None:
@@ -2210,6 +2286,7 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
             self._fold_reflect(self._destandardise(u, modes))
         )
         canon, _ = self._base_to_canon(t)
+        modes, unrouted = self._routed(canon, modes)
         x, fwd_logdet = self._apply_group_action(
             canon, modes, inverse=False
         )
@@ -2220,6 +2297,9 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         log_q = self._mixture_log_prob_from_canonical(
             canon, modes, x, -fwd_logdet, context
         )
+        if unrouted is not None:
+            # a non-finite log_j: backward_pass discards the draw
+            log_q = log_q.masked_fill(unrouted, -float("inf"))
         if context is None:
             # the group element of every draw, for :meth:`element_lookup`
             self._element_cache = dict(
@@ -2260,7 +2340,7 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
             (element,) = element
         pre, conj_logdet = self._apply_group_action(x, element, inverse=True)
         lp = (
-            torch.log(self.proposal_weights[element])
+            self._log_element_weight(element)
             + self._base_log_prob(pre, element, context=context)
             + self._canon_log_det(element)
             + conj_logdet
@@ -2305,6 +2385,33 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         self.base_flow.end_iteration()
 
 
+def group_mixture_wrappers(module):
+    """The :class:`DiscreteGroupMixtureFlowWrapper` modules of a flow model
+    (the experts of a clustered mixture, its background expert, the wrapper
+    inside a heavy-kernel blend)."""
+    if module is None:
+        return []
+    return [
+        m for m in module.modules()
+        if isinstance(m, DiscreteGroupMixtureFlowWrapper)
+    ]
+
+
+@contextlib.contextmanager
+def cell_router_installed(module, router):
+    """Install ``router`` as the ``cell_router`` of every group-summed
+    wrapper of ``module`` for the duration of the block (it is never
+    pickled or copied with the model)."""
+    wrappers = [w for w in group_mixture_wrappers(module) if w.group_summed]
+    for w in wrappers:
+        w.cell_router = router
+    try:
+        yield wrappers
+    finally:
+        for w in wrappers:
+            w.cell_router = None
+
+
 class GroupMixtureFlowModel(FlowModel):
     """FlowModel that builds a :class:`DiscreteGroupMixtureFlowWrapper`.
 
@@ -2342,6 +2449,9 @@ class GroupMixtureFlowModel(FlowModel):
     curvature_shear_powers = None
     #: See :class:`DiscreteGroupMixtureFlowWrapper` ``mode_shift``.
     mode_shift = None
+    #: See :class:`DiscreteGroupMixtureFlowWrapper` ``group_summed`` (also
+    #: ``flow_config["group_summed"]``).
+    group_summed = False
 
     def initialise(self):
         """Initialise the model and optimiser via :meth:`get_model`."""
@@ -2439,6 +2549,11 @@ class GroupMixtureFlowModel(FlowModel):
         )
         if not isinstance(mode_shift, (list, tuple)):
             mode_shift = None
+        group_summed = bool(
+            config_clean.pop(
+                "group_summed", getattr(self, "group_summed", False)
+            )
+        )
         if not isinstance(circular_parameters, (list, tuple)):
             circular_parameters = None
         if circular_parameters:
@@ -2495,6 +2610,7 @@ class GroupMixtureFlowModel(FlowModel):
             curvature_shear=curvature_shear,
             mode_shift=mode_shift,
             curvature_shear_powers=curvature_shear_powers,
+            group_summed=group_summed,
         )
 
 
@@ -4502,7 +4618,7 @@ class GroupFlowProposalMixin:
                     element, _, claimed = wrapper._assign_branch(xp)
                 log_el = torch.where(
                     claimed,
-                    torch.log(wrapper.proposal_weights)[element],
+                    wrapper._log_element_weight(element),
                     torch.zeros(n, dtype=xp.dtype, device=xp.device),
                 )
                 log_pi = log_w[j] + log_el
