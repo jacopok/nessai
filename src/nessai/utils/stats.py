@@ -26,6 +26,66 @@ def effective_sample_size(log_w):
     return n
 
 
+def pareto_khat(log_w):
+    """Pareto tail index k-hat of importance weights (PSIS, Vehtari et al.
+    2024): a generalised Pareto distribution fitted to the largest
+    ``min(n / 5, 3 sqrt n)`` weights with the Zhang & Stephens (2009)
+    estimator and its weakly informative prior on k. Below 0.5 the weights
+    have a finite variance; between 0.5 and 0.7 a finite mean but an
+    infinite variance (the estimates converge slowly, ESS and error
+    estimates are unreliable); above 0.7 the importance-sampling estimates
+    are unreliable. ``nan`` for fewer than 500 finite weights (a tail of
+    fewer than 67), or for ties: half the tail tied with its cutoff, fewer
+    than 10 distinct values in it or a repeated largest weight (e.g.
+    capped weights).
+
+    Parameters
+    ----------
+    log_w : array_like
+        Log-weights (any normalisation).
+
+    Returns
+    -------
+    float
+        k-hat.
+    """
+    log_w = np.asarray(log_w, dtype=float)
+    log_w = log_w[np.isfinite(log_w)]
+    n = log_w.size
+    if n < 500:
+        return np.nan
+    m = int(min(n / 5, 3 * np.sqrt(n)))
+    s = np.sort(log_w) - log_w.max()
+    x = np.exp(s[-m:]) - np.exp(s[-m - 1])
+    # ties (capped or thinned weights) are no tail: half the tail tied with
+    # the cutoff, too few distinct values or a repeated largest weight (a
+    # cap) leave the fit undetermined
+    # exceedances at round-off level are ties with the cutoff weight
+    pos = x > 1e-9 * x[-1]
+    if (
+        pos.sum() < m / 2
+        or len(np.unique(x[pos])) < 10
+        or np.sum(x >= x[-1] * (1 - 1e-12)) > 1
+    ):
+        return np.nan
+    x = x[pos]
+    m = x.size
+    # Zhang & Stephens (2009), as in PSIS
+    m_est = 30 + int(np.sqrt(m))
+    b = 1 - np.sqrt(m_est / (np.arange(1, m_est + 1) - 0.5))
+    b /= 3 * x[int(m / 4 + 0.5) - 1]
+    b += 1 / x[-1]
+    k = np.log1p(-b[:, None] * x).mean(axis=1)
+    len_scale = m * (np.log(-(b / k)) - k - 1)
+    weights = 1 / np.exp(len_scale - len_scale[:, None]).sum(axis=1)
+    ok = weights >= 10 * np.finfo(float).eps
+    weights, b = weights[ok], b[ok]
+    weights /= weights.sum()
+    b_post = np.sum(b * weights)
+    k_post = np.log1p(-b_post * x).mean()
+    return float((m * k_post + 10 * 0.5) / (m + 10))
+
+
 def rolling_mean(x, N=10):
     """Compute the rolling mean with a given window size.
 

@@ -28,6 +28,7 @@ from ..utils.information import differential_entropy
 from ..utils.optimise import optimise_meta_proposal_weights
 from ..utils.stats import (
     effective_sample_size,
+    pareto_khat,
     weighted_quantile,
 )
 from ..utils.structures import get_inverse_indices, get_subset_arrays
@@ -42,13 +43,26 @@ logger = logging.getLogger(__name__)
 
 def _keep_log_prob(log_w: np.ndarray, n: int, beta: float) -> np.ndarray:
     """log p_i = min(0, beta (log w_i - log c)), with log c such that
-    sum(p_i) = n (bisection: the sum falls as c grows)."""
-    lo, hi = log_w.min() - 50 / beta, log_w.max() + 50 / beta
+    sum(p_i) = n (bisection: the sum falls as c grows).
+
+    Zero weights (log w = -inf) get p = 0 and the bisection runs over the
+    others: an infinite bracket would make every p NaN. A NaN or +inf
+    weight is an error upstream and raises."""
+    log_w = np.asarray(log_w, dtype=float)
+    if np.isnan(log_w).any() or np.isposinf(log_w).any():
+        raise ValueError("Keep probabilities of NaN or +inf log-weights")
+    finite = np.isfinite(log_w)
+    if not finite.any():
+        raise ValueError("Keep probabilities with every weight zero")
+    lw = log_w[finite]
+    lo, hi = lw.min() - 50 / beta, lw.max() + 50 / beta
     for _ in range(200):
         mid = 0.5 * (lo + hi)
-        s = np.exp(np.minimum(0, beta * (log_w - mid))).sum()
+        s = np.exp(np.minimum(0, beta * (lw - mid))).sum()
         lo, hi = (mid, hi) if s > n else (lo, mid)
-    return np.minimum(0, beta * (log_w - hi))
+    log_p = np.full(log_w.shape, -np.inf)
+    log_p[finite] = np.minimum(0, beta * (lw - hi))
+    return log_p
 
 
 class OrderedSamples:
@@ -501,6 +515,15 @@ class ImportanceNestedSampler(BaseNestedSampler):
         against the full meta-proposal. No sample then trains more than one
         level. With ``min_training_ess`` (and ``decision_samples =
         "training"``) the ESS test is made on that set.
+    training_margin
+        If set (beta > 0), each level is trained on every training sample,
+        not only those above the threshold L*, with the target
+        prior * min(1, (L / L*) ** beta): the weights logW + beta *
+        min(0, ln L - ln L*) (samples whose factor is below exp(-30)
+        dropped), then thinned as ``training_max_samples`` says. The level
+        then also learns the region just below its threshold, as nessai's
+        flows do from their dead points (``memory``). The ESS test of
+        ``min_training_ess`` stays on the samples above the threshold.
     threshold_step_scale
         Fraction in (0, 1] of the threshold method's step in ln X taken at
         each level: the weighted fraction of the samples kept above the new
@@ -597,6 +620,7 @@ class ImportanceNestedSampler(BaseNestedSampler):
         level_thin_score: str = "weight",
         decision_samples: str = "training",
         training_fresh_only: bool = False,
+        training_margin: Optional[float] = None,
         proposal_class: Optional[Union[str, type]] = None,
         proposal_kwargs: Optional[dict] = None,
         **kwargs: Any,
@@ -717,6 +741,15 @@ class ImportanceNestedSampler(BaseNestedSampler):
             raise ValueError("decision_samples='iid' needs draw_iid_live")
         self.decision_samples = decision_samples
         self.training_fresh_only = bool(training_fresh_only)
+        if training_margin is not None and not float(training_margin) > 0:
+            raise ValueError("training_margin must be positive")
+        if training_margin is not None and training_fresh_only:
+            raise ValueError(
+                "training_margin and training_fresh_only are exclusive"
+            )
+        self.training_margin = (
+            None if training_margin is None else float(training_margin)
+        )
         self.training_round = 0
         self._round_start_counts = {}
         self.logX = 0.0
@@ -1525,6 +1558,17 @@ class ImportanceNestedSampler(BaseNestedSampler):
         return effective_sample_size(log_w)
 
     def training_ess(self, threshold: float) -> float:
+        """:meth:`_training_ess`, checked: a NaN would pass every
+        ``ess < min_training_ess`` comparison, so it raises."""
+        ess = self._training_ess(threshold)
+        if not np.isfinite(ess):
+            raise RuntimeError(
+                f"Training ESS above logL {threshold} is {ess}: "
+                "non-finite sample weights"
+            )
+        return ess
+
+    def _training_ess(self, threshold: float) -> float:
         """ESS of the live points at or above ``threshold``, the expected ESS
         after subsampling with ``training_max_samples``; with
         ``decision_samples = "iid"`` the ESS of the i.i.d. samples at or
@@ -1646,6 +1690,43 @@ class ImportanceNestedSampler(BaseNestedSampler):
             else:
                 logger.info(msg)
         return threshold
+
+    def _record_khat(self, k_above: float, k_set: float) -> None:
+        """Pareto k-hat (:func:`nessai.utils.stats.pareto_khat`) at a new
+        level, logged and kept in ``history["khat"]`` as (iteration,
+        threshold, training samples above it, the training set before its
+        subsample (with ``training_margin`` the samples below the threshold
+        too), i.i.d. samples above it, i.i.d. posterior weights L w): the
+        tail of the weights the level learns from, and that of the
+        evidence and posterior estimates. Above 0.5 the weights' variance
+        is infinite and the ESS and evidence error are unreliable; above
+        0.7 the estimates themselves are."""
+        k_iid = k_post = np.nan
+        iid = getattr(self, "iid_samples", None)
+        if iid is not None and iid.samples is not None and iid.samples.size:
+            s = iid.samples
+            k_iid = pareto_khat(
+                s["logW"][s["logL"] >= self.log_likelihood_threshold]
+            )
+            k_post = pareto_khat(s["logL"] + s["logW"])
+        self.history.setdefault("khat", []).append(
+            (
+                self.iteration,
+                float(self.log_likelihood_threshold),
+                float(k_above),
+                float(k_set),
+                float(k_iid),
+                float(k_post),
+            )
+        )
+        flag = " (unreliable)" if max(
+            np.nan_to_num(k, nan=0.0) for k in (k_above, k_iid, k_post)
+        ) > 0.7 else ""
+        logger.info(
+            f"Pareto k-hat: training above the threshold {k_above:.2f}, "
+            f"training set {k_set:.2f}, i.i.d. above it {k_iid:.2f}, "
+            f"posterior weights {k_post:.2f}{flag}"
+        )
 
     def _measure_retrain(self, current: float) -> None:
         """The ESS gain of the retrain made at the last call (above the
@@ -1813,6 +1894,30 @@ class ImportanceNestedSampler(BaseNestedSampler):
                     "training on every sample above it"
                 )
 
+        k_above = pareto_khat(self.current_training_samples["logW"])
+        k_set = k_above
+        beta = getattr(self, "training_margin", None)
+        if beta is not None:
+            s = self.training_samples.samples
+            log_f = beta * np.minimum(
+                0.0, s["logL"] - self.log_likelihood_threshold
+            )
+            keep = log_f > -30.0
+            log_w = s["logW"][keep] + log_f[keep]
+            below = s["logL"][keep] < self.log_likelihood_threshold
+            frac = np.exp(logsumexp(log_w[below]) - logsumexp(log_w))
+            self.current_training_samples = s[keep].copy()
+            self.current_training_samples["logW"] = log_w
+            self.current_training_log_q = self.training_samples.log_q[
+                keep
+            ].copy()
+            k_set = pareto_khat(log_w)
+            logger.info(
+                f"Training margin beta {beta:g}: {keep.sum()} samples "
+                f"({below.sum()} below the threshold, {frac:.1%} of the "
+                f"weight), ESS {effective_sample_size(log_w):.0f}"
+            )
+
         n_max = getattr(self, "training_max_samples", None)
         if n_max is not None and len(self.current_training_samples) > n_max:
             log_w = self.current_training_samples["logW"]
@@ -1839,6 +1944,7 @@ class ImportanceNestedSampler(BaseNestedSampler):
             "Training next proposal with "
             f"{len(self.current_training_samples)} samples"
         )
+        self._record_khat(k_above, k_set)
 
         logger.debug("Updating the contour")
         logger.debug(

@@ -833,7 +833,9 @@ class LevelFlowProposal(Proposal):
         kept, made = 0, 0
         while made < self.n_pilot:
             m = min(_CHUNK, self.n_pilot - made)
-            kept += len(self._draw_physical(prop, m, box))
+            x = self._draw_physical(prop, m, box)
+            # the round trip's drops (_to_unit) truncate the level too
+            kept += len(self._to_unit(x)) if len(x) else 0
             made += m
         if not kept and not strict:
             return -np.inf, 0
@@ -1062,11 +1064,20 @@ class LevelFlowProposal(Proposal):
         samples = empty_structured_array(len(x), dtype=self.dtype)
         for name in self.model.names:
             samples[name] = u[name]
-        samples = samples[self.model.in_unit_hypercube(samples)]
+        # The hypercube is half-open: in_unit_hypercube accepts u = 1 but
+        # the prior there (log_prior_unit_hypercube) is zero, so a draw whose
+        # cdf rounds to 1 (a flow tail saturating at an upper prior bound)
+        # would get ln w = -inf.  Keep only the points the prior supports.
+        with np.errstate(divide="ignore"):
+            log_u = self.model.log_prior_unit_hypercube(samples)
+        samples = samples[
+            self.model.in_unit_hypercube(samples) & np.isfinite(log_u)
+        ]
         # Drop the draws whose round trip lands where a marginal prior's
         # density vanishes (e.g. a Sine prior at 0, an aligned-spin prior at
         # +-chi_max): there ln q in the hypercube is -inf - -inf, undefined.
-        # The set has measure ~1e-16, so no level's normalisation changes.
+        # Both drops truncate the level: its support mass
+        # (_log_support_mass) is counted after this same filter.
         with np.errstate(divide="ignore", invalid="ignore"):
             log_j = self._physical(samples)[1]
         return samples[np.isfinite(log_j)]
@@ -1110,9 +1121,9 @@ class LevelFlowProposal(Proposal):
             samples
         )
         samples["logW"] = samples["logU"] - samples["logQ"]
-        if np.isposinf(samples["logW"]).any() or np.isnan(log_Q).any():
+        if (~np.isfinite(samples["logW"])).any() or np.isnan(log_Q).any():
             raise RuntimeError(
-                "Samples with an infinite weight or an undefined density: "
+                "Samples with an infinite or zero weight or an undefined density: "
                 "a draw outside its own level's support"
             )
         return samples, log_q

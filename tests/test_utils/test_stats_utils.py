@@ -63,3 +63,34 @@ def test_weighted_quantile_value_error_neff():
         weighted_quantile(
             [1, 2], 0.5, log_weights=np.array([-np.inf, -np.inf])
         )
+
+
+@pytest.mark.parametrize("k", [0.2, 0.5, 0.9])
+def test_pareto_khat_recovers_the_tail_index(k):
+    from scipy.stats import genpareto
+
+    from nessai.utils.stats import pareto_khat
+
+    rng = np.random.default_rng(3)
+    est = [
+        pareto_khat(np.log(1 + genpareto.rvs(k, size=20000, random_state=rng)))
+        for _ in range(5)
+    ]
+    assert abs(np.mean(est) - k) < 0.12
+
+
+def test_pareto_khat_few_weights_is_nan():
+    from nessai.utils.stats import pareto_khat
+
+    assert np.isnan(pareto_khat(np.zeros(10)))
+    assert np.isnan(pareto_khat(np.zeros(400)))
+    assert np.isnan(pareto_khat(np.full(1000, -np.inf)))
+
+
+def test_pareto_khat_ties_are_nan():
+    """Capped weights: the largest all equal, no tail to fit."""
+    from nessai.utils.stats import pareto_khat
+
+    lw = np.log(np.random.default_rng(0).uniform(size=5000))
+    lw[lw > np.log(0.5)] = np.log(0.5)
+    assert np.isnan(pareto_khat(lw))
