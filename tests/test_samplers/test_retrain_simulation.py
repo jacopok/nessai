@@ -135,16 +135,21 @@ def test_lineage_break_is_reset():
     assert all(r.resets >= 1 and r.discarded == 0 for r in runs)
 
 
-def test_shock_reset_is_discarded():
+@pytest.mark.parametrize("mode", ["offset", "joint"])
+def test_shock_reset_is_discarded(mode):
     """When every flow gets worse a reset does not help: it is discarded
-    and costs little."""
+    and costs little. (With the joint lineage mode the schedule differs and
+    fewer of these three seeds reach a reset to discard: only the cost is
+    checked.)"""
     p = short("shock")
     seeds = (0, 1, 2)
-    new, runs = mean_cost(p, seeds=seeds)
+    kw = dict(lineage_mode=mode)
+    new, runs = mean_cost(p, seeds=seeds, decision_kwargs=kw)
     no_drop, _ = mean_cost(
-        p, seeds=seeds, decision_kwargs=dict(reset_on_drop=None)
+        p, seeds=seeds, decision_kwargs=dict(reset_on_drop=None, **kw)
     )
-    assert sum(r.discarded for r in runs) >= 2
+    if mode == "offset":
+        assert sum(r.discarded for r in runs) >= 2
     assert new < 1.1 * no_drop
 
 

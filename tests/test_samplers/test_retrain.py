@@ -609,7 +609,7 @@ def test_lineage_exponent_invalid():
 
 
 def test_long_run_rate_with_lineage_is_self_consistent(rng):
-    d = lineage_decision(rng, lineage_exponent=0.3)
+    d = lineage_decision(rng, lineage_exponent=0.3, lineage_mode="offset")
     off = lineage_decision(rng, lineage_exponent=None).long_run_rate()
     rate = d.long_run_rate()
     assert 0 < rate["G"]
@@ -633,7 +633,7 @@ def test_lineage_retrains_more_often(rng):
         it = run_episodes(d, np.random.default_rng(3), [np.log(0.3)] * 4, 150)
     assert old.decide(it, 300, remaining=20_000) is False
     assert new.decide(it, 300, remaining=20_000) is True
-    assert new.log[-1]["G"] > 0
+    assert new.log[-1]["tau"] < old.log[-1]["tau"]
 
 
 def test_cost_trend(rng):
@@ -1071,3 +1071,45 @@ def test_region_flow_reset_with_decision(rollback):
         region.proposal.reset_model_weights.assert_called_once_with(
             weights=True, permutations=True
         )
+
+
+def test_lineage_mode_invalid():
+    with pytest.raises(ValueError, match="lineage_mode"):
+        RetrainDecision(100, lineage_mode="other")
+
+
+def test_joint_without_lineage_is_the_renewal(rng):
+    """With b = 0 the joint optimum is the renewal solution."""
+    d = lineage_decision(rng, lineage_exponent=1e-12)
+    joint = d.long_run_rate()
+    renewal = lineage_decision(rng, lineage_exponent=None).long_run_rate()
+    assert joint["tau"] == pytest.approx(renewal["tau"], rel=0.05)
+    assert joint["g"] == pytest.approx(renewal["g"], rel=0.05)
+
+
+def test_joint_interval_is_smooth_in_the_exponent(rng):
+    """The interval falls monotonically and without jumps as b grows, and
+    is never pinned at one pool (the offset mode's clip at G >= T)."""
+    taus = []
+    for b in np.linspace(0.0, 0.6, 31):
+        d = lineage_decision(np.random.default_rng(1), lineage_exponent=b)
+        taus.append(d.long_run_rate()["tau"])
+    taus = np.array(taus)
+    assert np.all(np.diff(taus) <= 1e-6 * taus[:-1])
+    assert np.max(np.abs(np.diff(np.log(taus)))) < 0.15
+    assert taus[-1] > lineage_decision(rng)._min_block() / 4
+
+
+def test_joint_horizon_from_the_sampler(rng):
+    """The lineage term counts the remaining iterations it is given, and
+    the fallback horizon without an estimate."""
+    d = lineage_decision(rng, lineage_exponent=0.3)
+    d._horizon = 1000.0
+    short = d.long_run_rate()["tau"]
+    d._horizon = 50_000.0
+    long = d.long_run_rate()["tau"]
+    assert long < short
+    d._horizon = np.inf
+    assert d._lineage_iterations() == d.lineage_fallback_horizon * d.nlive
+    d.lineage_horizon = 2.0
+    assert d._lineage_iterations() == 2.0 * d.nlive

@@ -554,7 +554,14 @@ class NestedSampler(BaseNestedSampler):
         return int(scale * proposal._poolsize)
 
     def _remaining_iterations(self):
-        """Rough estimate of the number of iterations left."""
+        """Estimate of the number of iterations left: that of the last
+        progress estimate (the ETA, see :mod:`nessai.samplers.progress`),
+        less the iterations since, or a rough one from dlogZ while there is
+        none."""
+        eta = getattr(self, "_eta_iterations", None)
+        if eta is not None:
+            it0, left = eta
+            return max(left - (self.iteration - it0), 0.0)
         tol = self.tolerance
         if not np.isfinite(self.condition) or tol <= 0:
             return np.inf
@@ -2899,9 +2906,15 @@ class NestedSampler(BaseNestedSampler):
         to stop and the sampling time to get there, as the product of its
         factors (see :mod:`nessai.samplers.progress`)."""
         try:
-            logger.info(format_progress(estimate_progress(self)))
+            progress = estimate_progress(self)
+            logger.info(format_progress(progress))
         except Exception:
             logger.debug("Progress estimate failed", exc_info=True)
+            return
+        # the remaining iterations for the retrain decision's horizon
+        left = progress.get("iterations", np.nan)
+        if np.isfinite(left) and hasattr(self, "iteration"):
+            self._eta_iterations = (self.iteration, float(left))
 
     def check_resume(self):
         """

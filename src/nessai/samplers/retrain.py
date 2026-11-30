@@ -56,13 +56,35 @@ training also lowers the cost of every later iteration by a fraction
 where ``C`` is the sampling cost per iteration, ``H`` the remaining number
 of iterations and ``tau`` the interval between trainings (later trainings
 make each one worth less). The training cost in the renewal problem is
-replaced by ``T - G``, and ``tau`` is solved for self-consistently. When
-``G >= T`` the flow is retrained whenever the pool is empty. ``C`` is
-extrapolated with the trend of the cost per iteration of recent fresh flows
-(``cost_trend``), capped at a growth of ``exp(max_cost_growth)`` over the
-horizon. With ``allow_reset``, the reset branch uses the same gain (that of
-the current lineage); what a reset costs in lineage is left to the
-measured reset gain.
+replaced by ``T - G`` (``lineage_mode='offset'``), ``tau`` is solved for
+self-consistently, and ``C`` is extrapolated with the trend of the cost per
+iteration of recent fresh flows (``cost_trend``), capped at a growth of
+``exp(max_cost_growth)`` over the horizon.
+
+This makes the schedule jump: ``T - G`` is a small difference of two
+comparable terms that enters the interval through ``sqrt(y)``, and the
+interval is pinned at one pool whenever ``G >= T``. The default,
+``lineage_mode='joint'``, instead chooses the interval ``tau`` of a
+schedule that trains every ``tau`` iterations by minimising its cost per
+iteration over the rest of the run,
+
+.. math::
+
+    J(\\tau) = \\frac{T}{\\tau} + \\frac{c}{A'}
+      \\frac{e^{k\\tau} - 1}{k\\tau}\\,\\Lambda(\\tau), \\qquad
+    \\Lambda(\\tau) = \\frac{1}{H}\\int_0^H
+      \\left(1 + \\frac{j}{N\\tau}\\right)^{-b}\\mathrm{d}j,
+
+which is smooth in ``b`` and the costs, and is the renewal problem when
+``b = 0``. The flow is retrained when continuing costs more per iteration
+than the break-even rate at the optimum, ``c / A' exp(k tau) Lambda``.
+``H`` is the sampler's estimate of the remaining iterations (that of the
+ETA, see :mod:`nessai.samplers.progress`), optionally capped by
+``lineage_horizon``. The joint mode does not extrapolate the cost per
+iteration (in replays of real runs the extrapolated trend made ``G``, and so
+the schedule, jump between consecutive decisions). In both modes, with
+``allow_reset`` the reset branch uses the lineage term of the current
+lineage; what a reset costs in lineage is left to the measured reset gain.
 
 Reset on a drop
 ---------------
@@ -500,10 +522,17 @@ class RetrainDecision:
         last reset, ``N^-b`` (see the module's "Lineage" section). A float
         applies to both; a dict has keys ``likelihood`` and ``population``.
         None or 0 disables the lineage term.
-    lineage_horizon : float
+    lineage_mode : {'joint', 'offset'}
+        How the lineage term enters the choice of the interval between
+        trainings (see the module's "Lineage" section): ``'joint'``
+        minimises the cost per iteration of a schedule with the lineage
+        improvement inside the objective; ``'offset'`` subtracts the saving
+        of one more training from the training cost of the renewal problem.
+    lineage_horizon : float or None
         Cap on the remaining iterations that the lineage term counts, in
-        units of ``nlive`` (the estimate of the remaining iterations is poor
-        early in a run).
+        units of ``nlive``. None: no cap, the remaining iterations are the
+        sampler's estimate (the ETA's, see :mod:`nessai.samplers.progress`),
+        or ``lineage_fallback_horizon`` x ``nlive`` while there is none.
     reset_on_drop : float or None
         Reset the flow when the log cost per iteration of a fresh flow rises
         by more than this (and by more than twice its uncertainty) above the
@@ -563,6 +592,12 @@ class RetrainDecision:
     # Defaults of objects pickled before these options existed: off
     lineage_exponent = None
     lineage_horizon = 50.0
+    lineage_mode = "offset"
+    lineage_fallback_horizon = 50.0
+    """Remaining iterations (x nlive) for the lineage term without an
+    estimate from the sampler"""
+    joint_grid = 400
+    """Points of the grid in the interval of the joint optimisation"""
     reset_on_drop = None
     reset_window = 1.0
     reset_rollback = False
@@ -598,7 +633,8 @@ class RetrainDecision:
         plan_pool=True,
         fresh_predictor="average",
         lineage_exponent=DEFAULT_LINEAGE_EXPONENT,
-        lineage_horizon=50.0,
+        lineage_mode="joint",
+        lineage_horizon=None,
         reset_on_drop=np.log(4.0),
         reset_window=1.0,
         reset_rollback=True,
@@ -631,6 +667,9 @@ class RetrainDecision:
         elif lineage_exponent is not None and lineage_exponent < 0:
             raise ValueError("lineage_exponent must be non-negative")
         self.lineage_exponent = lineage_exponent
+        if lineage_mode not in ("joint", "offset"):
+            raise ValueError(f"Unknown lineage_mode: {lineage_mode}")
+        self.lineage_mode = lineage_mode
         self.lineage_horizon = lineage_horizon
         self.reset_on_drop = reset_on_drop
         self.reset_window = reset_window
@@ -1009,18 +1048,10 @@ class RetrainDecision:
         current lineage, if the flow is then trained every ``tau``
         iterations (``c``, ``a`` and ``k``: cost per pool point, fresh
         acceptance and decay rate)."""
-        weights = self._lineage_weights()
-        parts = self.cost_components()
-        horizon = self._horizon if horizon is None else horizon
-        if weights is None or parts is None or horizon is None:
+        b = self._lineage_b()
+        h = self._lineage_iterations(horizon)
+        if b == 0.0 or h is None or h <= 0:
             return 0.0
-        h = self.lineage_horizon * self.nlive
-        if np.isfinite(horizon):
-            h = min(horizon, h)
-        if h <= 0:
-            return 0.0
-        like, pop = parts
-        b = (weights[0] * like + weights[1] * pop) / (like + pop)
         t = max(tau, float(self._min_block()))
         # sampling cost per iteration, averaged over a cycle
         cost = c / a * np.expm1(k * t) / (k * t)
@@ -1029,6 +1060,72 @@ class RetrainDecision:
             growth = self.max_cost_growth / h
         return float(
             b * cost * lineage_sum(self.lineage_length(), t, h, growth=growth)
+        )
+
+    def _lineage_b(self):
+        """Exponent of the cost of a pool point in the lineage length: the
+        likelihood and population exponents weighted by their shares."""
+        weights = self._lineage_weights()
+        parts = self.cost_components()
+        if weights is None or parts is None:
+            return 0.0
+        like, pop = parts
+        return float((weights[0] * like + weights[1] * pop) / (like + pop))
+
+    def _lineage_iterations(self, horizon=None):
+        """Remaining iterations the lineage term counts, or None."""
+        horizon = self._horizon if horizon is None else horizon
+        if horizon is None:
+            return None
+        if np.isfinite(horizon):
+            h = float(horizon)
+        else:
+            h = self.lineage_fallback_horizon * self.nlive
+        if self.lineage_horizon is not None:
+            h = min(h, self.lineage_horizon * self.nlive)
+        return h
+
+    def _joint(self, T, c, a, k):
+        """Interval between trainings that minimises the cost per
+        iteration of a schedule training every ``tau`` iterations,
+
+        .. math::
+
+            J(\\tau) = \\frac{T}{\\tau} + \\frac{c}{A'}
+              \\frac{e^{k\\tau} - 1}{k\\tau} \\Lambda(\\tau),
+            \\quad
+            \\Lambda(\\tau) = \\frac{1}{H}\\int_0^H
+              \\left(1 + \\frac{j}{N\\tau}\\right)^{-b} \\mathrm{d}j,
+
+        over the ``H`` remaining iterations of a lineage of ``N``
+        trainings. ``g`` is the break-even rate at that interval,
+        ``c / A' exp(k tau) Lambda(tau)``: the decision retrains when
+        continuing costs more per iteration. With ``b = 0`` this is the
+        renewal solution."""
+        b = self._lineage_b()
+        h = self._lineage_iterations()
+        if b == 0.0 or h is None or h <= 0:
+            return None
+        n = max(self.lineage_length(), 1)
+        tau = np.geomspace(
+            max(self._min_block() / 4, 1.0),
+            max(100.0 / k, 4 * self._min_block()),
+            self.joint_grid,
+        )
+        # Lambda in closed form
+        u = h / (n * tau)
+        if abs(b - 1.0) < 1e-9:
+            lam = np.log1p(u) / u
+        else:
+            lam = np.expm1((1 - b) * np.log1p(u)) / ((1 - b) * u)
+        phi = np.expm1(k * tau) / (k * tau)
+        J = T / tau + c / a * phi * lam
+        i = int(np.argmin(J))
+        t = float(tau[i])
+        g = float(c / a * np.exp(k * t) * lam[i])
+        return dict(
+            g=g, tau=t, T=T, c=c, a=a, k=k, y=T * k * a / c,
+            T_train=T, G=0.0, J=float(J[i]), lineage_factor=float(lam[i]),
         )
 
     def cost_trend(self):
@@ -1089,6 +1186,9 @@ class RetrainDecision:
         base = self._renewal(T, c, a_eff, k_eff)
         if self._lineage_weights() is None or self._horizon is None:
             return base | dict(T_train=T, G=0.0)
+        if getattr(self, "lineage_mode", "offset") == "joint":
+            joint = self._joint(T, c, a_eff, k_eff)
+            return joint if joint is not None else base | dict(T_train=T, G=0.0)
 
         def solve(tau):
             gain = self.lineage_gain(tau, c, a_eff, k_eff)
