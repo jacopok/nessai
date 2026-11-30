@@ -158,12 +158,6 @@ class FlowSampler:
 
         if resume and self.check_resume(resume_file, resume_data):
             weights_path = weights_path or weights_file
-            # options a resumed sampler takes from this call
-            resume_options = {
-                key: kwargs[key]
-                for key in ("partition",)
-                if kwargs.get(key) is not None
-            }
             if resume_data is not None:
                 self.ns = self._resume_from_data(
                     SamplerClass,
@@ -173,7 +167,6 @@ class FlowSampler:
                     weights_path=weights_path,
                     flow_config=kwargs.get("flow_config"),
                     checkpoint_callback=kwargs.get("checkpoint_callback"),
-                    **resume_options,
                 )
             else:
                 self.ns = self._resume_from_file(
@@ -184,9 +177,7 @@ class FlowSampler:
                     weights_path=weights_path,
                     flow_config=kwargs.get("flow_config"),
                     checkpoint_callback=kwargs.get("checkpoint_callback"),
-                    **resume_options,
                 )
-            self._apply_resume_overrides(kwargs)
         else:
             logger.debug("Not resuming sampler")
             self.ns = SamplerClass(
@@ -209,33 +200,6 @@ class FlowSampler:
                 "Signal handling is disabled. nessai will not automatically "
                 "checkpoint when exited."
             )
-
-    #: sampler options this call sets on a resumed sampler: they only steer
-    #: what the sampler does next, never what it has already done
-    #: sampler options a resume takes from the new kwargs (allowed values;
-    #: "int-or-none": a non-negative int or None)
-    RESUME_OVERRIDES = {
-        "min_training_ess_top_up": ("latest", "ess_gain"),
-        "min_training_ess_retrain_rule": ("fixed", "measured"),
-        "min_training_ess_max_retrains": "int-or-none",
-    }
-
-    def _apply_resume_overrides(self, kwargs):
-        for key, allowed in self.RESUME_OVERRIDES.items():
-            if key not in kwargs or not hasattr(self.ns, "min_training_ess"):
-                continue
-            value = kwargs[key]
-            if allowed == "int-or-none":
-                if value is not None and not (
-                    isinstance(value, int) and value >= 0
-                ):
-                    raise ValueError(f"{key} must be a non-negative int or None")
-            elif value not in allowed:
-                raise ValueError(f"{key} must be one of {allowed}")
-            old = getattr(self.ns, key, None)
-            if old != value:
-                logger.info(f"Resumed sampler: {key} {old} -> {value}")
-            setattr(self.ns, key, value)
 
     def check_resume(self, resume_file, resume_data):
         """Check if it is possible to resume the sampler"""

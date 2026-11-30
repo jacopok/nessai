@@ -14,7 +14,6 @@ from scipy.special import logsumexp
 from ... import config
 from ...livepoint import empty_structured_array, live_points_to_array
 from ...utils.structures import get_subset_arrays
-from ...utils.temperature import optimise_latent_temperature
 from .base import BaseFlowProposal
 from .truncation import (
     TruncationScheme,
@@ -44,47 +43,6 @@ def _clip_weights(weights: np.ndarray) -> np.ndarray:
     return weights
 
 
-def _weight_cap_for_mass(weights: np.ndarray, mass: float) -> float:
-    """Smallest cap ``c`` whose excess ``sum(max(w - c, 0))`` is at most
-    ``mass * sum(w)``.
-
-    Rejection sampling with the bound ``c`` instead of ``max(w)`` accepts a
-    draw with probability ``min(w, c) / c``, so the population follows
-    ``p * min(1, c / w)``: exactly the prior except on the draws above the
-    cap, which lose the fraction ``mass`` of the prior mass of the support
-    (as estimated by the draws themselves).
-    """
-    w = np.sort(weights[np.isfinite(weights)])[::-1]
-    if not len(w):
-        return np.nan
-    total = w.sum()
-    top = np.cumsum(w)
-    k = np.arange(1, len(w) + 1)
-    # excess over a cap equal to the k-th largest weight: increasing in k
-    excess = top - k * w
-    n = int(np.searchsorted(excess, mass * total, side="right"))
-    # the cap lies between the (n+1)-th and n-th largest weights
-    return float(max((top[n - 1] - mass * total) / n, w[min(n, len(w) - 1)]))
-
-
-def _weight_cap_for_yield(weights: np.ndarray, n_yield: float) -> float:
-    """Largest cap ``c`` whose expected rejection-sampling yield
-    ``sum(min(w, c)) / c`` is at least ``n_yield``.
-    """
-    w = np.sort(weights[np.isfinite(weights)])[::-1]
-    if not len(w) or n_yield <= 0:
-        return np.inf
-    if n_yield >= len(w):
-        return float(w[-1])
-    total = w.sum()
-    # with the k largest weights above the cap: k + (total - top_k) / c = Y
-    k = np.arange(int(np.ceil(n_yield)))
-    top = np.concatenate([[0.0], np.cumsum(w)])[k]
-    cap = (total - top) / (n_yield - k)
-    ok = w[k] <= cap
-    return float(cap[np.argmax(ok)]) if ok.any() else float(w[-1])
-
-
 class FlowProposal(BaseFlowProposal):
     """Proposal that samples in latent space using the trained flow.
 
@@ -100,29 +58,6 @@ class FlowProposal(BaseFlowProposal):
     latent_temperature : float, optional
         The temperature to use for the latent space. If None, no scaling is
         applied.
-    adapt_latent_temperature : bool, optional
-        If True, the latent temperature is re-estimated after every call to
-        :meth:`populate` by retroactively reweighting the drawn batch of latent
-        radii and importance weights (see
-        :func:`nessai.utils.temperature.optimise_latent_temperature`). The
-        temperature is initialised to 1.0 if not otherwise set.
-    latent_temperature_kwargs : dict, optional
-        Extra keyword arguments forwarded to
-        :func:`nessai.utils.temperature.optimise_latent_temperature`, e.g.
-        ``criterion`` ("efficiency" or "ess"), ``tau`` or ``grid_range``.
-    latent_temperature_validate : bool, optional
-        If True (default) a candidate temperature is only adopted when a fresh
-        validation batch drawn at that temperature has a higher rejection
-        efficiency than one drawn at the current temperature; otherwise the
-        geometric midpoint is tried, and failing that the temperature is left
-        unchanged. This guards against the retroactive estimate being
-        optimistically biased away from the draw temperature.
-    latent_temperature_validation_size : int, optional
-        Number of latent samples per validation batch. Defaults to
-        ``drawsize``.
-    latent_temperature_warmup : int, optional
-        Number of flow trainings to wait before adapting the temperature; the
-        density model is unreliable early in the run. Defaults to 2.
     constant_volume_mode : bool, optional
         Whether to use constant volume mode for the latent radius. This argument
         is deprecated and should be configured via :code:`truncation_methods`
@@ -180,19 +115,6 @@ class FlowProposal(BaseFlowProposal):
         dictionary should match the names of the truncation methods.
     clip_population_weights : bool, optional
         Clip the largest ``ceil(sqrt(N))`` rejection weights to their mean.
-    population_weight_cap_mass : float, optional
-        If set, the rejection bound is the smallest weight cap under which the
-        draws above it lose at most this fraction of the prior mass of the
-        proposal's support (instead of the largest weight). Trades a
-        controlled under-sampling of the lowest-density fringe of the
-        support for population efficiency. Best combined with
-        :code:`accumulate_weights=True`, which sets the cap from every draw
-        of the populate call rather than batch by batch. If a heavy-tailed
-        weight distribution (a poorly fitted flow) would make that cap yield
-        fewer than ``N * n_samples / max_samples`` points after ``N`` draws
-        (counted before truncation, as ``max_samples`` is), the cap is
-        lowered to that yield, so the pool always fills within
-        ``max_samples`` draws; the prior mass then under-sampled is logged.
     sum_mirror_density : bool, optional
         With a reparameterisation that duplicates the points by boundary
         inversion, a draw on either side of the boundary is folded back to the
@@ -247,11 +169,6 @@ class FlowProposal(BaseFlowProposal):
         poolsize=None,
         latent_prior=None,
         latent_temperature=None,
-        adapt_latent_temperature=False,
-        latent_temperature_kwargs=None,
-        latent_temperature_validate=True,
-        latent_temperature_validation_size=None,
-        latent_temperature_warmup=2,
         constant_volume_mode=None,
         volume_fraction=None,
         fuzz=None,
@@ -268,7 +185,6 @@ class FlowProposal(BaseFlowProposal):
         truncation_methods=None,
         truncation_kwargs=None,
         clip_population_weights=False,
-        population_weight_cap_mass=None,
         sum_mirror_density=False,
         threshold_from_live_points=False,
         latent_distortion=None,
@@ -300,13 +216,7 @@ class FlowProposal(BaseFlowProposal):
             drawsize,
             latent_prior=latent_prior,
             latent_temperature=latent_temperature,
-            adapt_latent_temperature=adapt_latent_temperature,
-            latent_temperature_kwargs=latent_temperature_kwargs,
-            latent_temperature_validate=latent_temperature_validate,
-            latent_temperature_validation_size=latent_temperature_validation_size,
-            latent_temperature_warmup=latent_temperature_warmup,
             clip_population_weights=clip_population_weights,
-            population_weight_cap_mass=population_weight_cap_mass,
         )
 
         self._truncation_scheme = TruncationScheme()
@@ -427,13 +337,7 @@ class FlowProposal(BaseFlowProposal):
         drawsize,
         latent_prior=None,
         latent_temperature=None,
-        adapt_latent_temperature=False,
-        latent_temperature_kwargs=None,
-        latent_temperature_validate=True,
-        latent_temperature_validation_size=None,
-        latent_temperature_warmup=2,
         clip_population_weights=False,
-        population_weight_cap_mass=None,
     ) -> None:
         """Configure settings related to population."""
         if drawsize is None:
@@ -453,61 +357,14 @@ class FlowProposal(BaseFlowProposal):
             if latent_temperature <= 0.0:
                 raise ValueError("latent_temperature must be positive")
 
-        if adapt_latent_temperature and latent_temperature is None:
-            latent_temperature = 1.0
-
         self.drawsize = drawsize
         self.latent_prior = "flow"
         self.latent_temperature = latent_temperature
-        self.adapt_latent_temperature = adapt_latent_temperature
-        self.latent_temperature_kwargs = {
-            **(latent_temperature_kwargs or {})
-        }
-        self.latent_temperature_validate = latent_temperature_validate
-        self.latent_temperature_validation_size = (
-            latent_temperature_validation_size
-        )
-        self.latent_temperature_warmup = int(latent_temperature_warmup)
-        self.latent_temperature_history = []
         self.clip_population_weights = clip_population_weights
-        if population_weight_cap_mass is not None:
-            population_weight_cap_mass = float(population_weight_cap_mass)
-            if not 0.0 < population_weight_cap_mass < 1.0:
-                raise ValueError(
-                    "population_weight_cap_mass must be in (0, 1)"
-                )
-            if clip_population_weights:
-                raise ValueError(
-                    "clip_population_weights and population_weight_cap_mass "
-                    "are mutually exclusive"
-                )
-        self.population_weight_cap_mass = population_weight_cap_mass
-
-    def _get_population_log_weights(
-        self, log_weights, min_yield=None
-    ) -> np.ndarray:
+    def _get_population_log_weights(self, log_weights) -> np.ndarray:
         """Return log-weights used in the rejection step during population."""
         log_weights = np.asarray(log_weights, dtype=float)
         log_weights = log_weights - np.nanmax(log_weights)
-        cap_mass = getattr(self, "population_weight_cap_mass", None)
-        if cap_mass is not None:
-            w = np.exp(log_weights)
-            cap = _weight_cap_for_mass(w, cap_mass)
-            if not np.isfinite(cap) or cap <= 0:
-                return log_weights
-            self._population_cap_lost_mass = None
-            if min_yield:
-                # a heavy tail must not stall the population: relax the cap
-                # until the draws so far yield their share of the pool
-                floor = _weight_cap_for_yield(w, min_yield)
-                if floor < cap:
-                    cap = floor
-                    finite = np.isfinite(w)
-                    self._population_cap_lost_mass = float(
-                        np.maximum(w[finite] - cap, 0.0).sum()
-                        / w[finite].sum()
-                    )
-            return np.minimum(log_weights - np.log(cap), 0.0)
         if not self.clip_population_weights:
             return log_weights
 
@@ -751,12 +608,8 @@ class FlowProposal(BaseFlowProposal):
     def _clip_excess_supported(self) -> bool:
         """Whether a pool point's acceptance probability before the weight
         cap is known: with the population weights as drawn (normalised by
-        their maximum), not re-capped by ``population_weight_cap_mass`` or
-        ``clip_population_weights``."""
-        return (
-            getattr(self, "population_weight_cap_mass", None) is None
-            and not self.clip_population_weights
-        )
+        their maximum), not re-capped by ``clip_population_weights``."""
+        return not self.clip_population_weights
 
     def _record_truncation_diagnostics(self, n_clipped, log_cap) -> None:
         """Per pool: the clipped share of the pool (clip mode) and the live
@@ -803,13 +656,8 @@ class FlowProposal(BaseFlowProposal):
         plot=True,
         r=None,
         max_samples=1_000_000,
-        pilot=False,
     ) -> None:
-        """Populate a pool of samples using staged truncation.
-
-        With ``pilot``, the pool is only drawn: no likelihood is evaluated
-        and nothing is counted (see :meth:`log_support_mass`).
-        """
+        """Populate a pool of samples using staged truncation."""
         st = datetime.datetime.now()
         if not self.initialised:
             raise RuntimeError(
@@ -818,8 +666,7 @@ class FlowProposal(BaseFlowProposal):
             )
 
         if (
-            not pilot
-            and getattr(self, "branch_weights", False) is True
+            getattr(self, "branch_weights", False) is True
             and getattr(self, "branch_weights_refit", False) is True
             and getattr(self, "training_count", 0) > 0
             and getattr(self, "current_live_points", None) is not None
@@ -851,9 +698,6 @@ class FlowProposal(BaseFlowProposal):
         n_accepted = 0
         accept = None
 
-        adapt_full_z = []
-        adapt_surv_z = []
-        adapt_surv_log_w = []
         log_cap = self._truncation_scheme.log_weight_cap
         clipped_all = np.empty(0, dtype=bool)
         n_clipped = 0
@@ -871,8 +715,6 @@ class FlowProposal(BaseFlowProposal):
             z = self.sample_latent_distribution(min(self.drawsize, n_samples))
             n_batch = z.shape[0]
             n_proposed += n_batch
-            if self.adapt_latent_temperature:
-                adapt_full_z.append(np.asarray(z, dtype=float))
             z = self._truncation_scheme.apply_latent(self, z)
             if not len(z):
                 if n_proposed > max_samples:
@@ -922,18 +764,13 @@ class FlowProposal(BaseFlowProposal):
             # the rejection step normalises by the largest (clipped) weight
             log_w_norm = np.nanmax(log_w) if len(log_w) else 0.0
 
-            if self.adapt_latent_temperature:
-                adapt_surv_z.append(np.asarray(z, dtype=float))
-                adapt_surv_log_w.append(np.asarray(log_w, dtype=float))
-
             if self.accumulate_weights:
                 samples = np.concatenate([samples, x])
                 log_weights = np.concatenate([log_weights, log_w])
                 clipped_all = np.concatenate([clipped_all, clipped])
                 log_excess_all = np.concatenate([log_excess_all, log_w_raw])
                 log_weights_rejection = self._get_population_log_weights(
-                    log_weights,
-                    min_yield=n_proposed * n_samples / max_samples,
+                    log_weights
                 )
                 log_n_expected = logsumexp(log_weights_rejection)
 
@@ -952,9 +789,7 @@ class FlowProposal(BaseFlowProposal):
                     self._warn_max_samples(max_samples)
                     break
             else:
-                log_w = self._get_population_log_weights(
-                    log_w, min_yield=n_batch * n_samples / max_samples
-                )
+                log_w = self._get_population_log_weights(log_w)
                 log_u = np.log(self.rng.random(len(log_w)))
                 accept = log_w > log_u
                 n_accept_batch = accept.sum()
@@ -973,8 +808,7 @@ class FlowProposal(BaseFlowProposal):
         if self.accumulate_weights:
             if accept is None or len(accept) != len(samples):
                 log_weights_rejection = self._get_population_log_weights(
-                    log_weights,
-                    min_yield=n_proposed * n_samples / max_samples,
+                    log_weights
                 )
                 log_u = np.log(self.rng.random(len(log_weights)))
                 accept = log_weights_rejection > log_u
@@ -990,32 +824,7 @@ class FlowProposal(BaseFlowProposal):
             pool_log_excess = pool_log_excess[: len(self.x)]
         self._record_truncation_diagnostics(n_clipped, log_cap)
 
-        if self.adapt_latent_temperature and adapt_full_z and not pilot:
-            full_z = np.concatenate(adapt_full_z)
-            r_full = np.sqrt(
-                np.sum(full_z[:, self.latent_real_mask] ** 2, axis=-1)
-            )
-            log_w_full = np.full(full_z.shape[0], -np.inf)
-            if adapt_surv_z:
-                surv_z = np.concatenate(adapt_surv_z)
-                surv_log_w = np.concatenate(adapt_surv_log_w)
-                index = {
-                    row.tobytes(): i for i, row in enumerate(full_z)
-                }
-                surv_idx = []
-                surv_w = []
-                for row, w in zip(surv_z, surv_log_w):
-                    i = index.get(row.tobytes())
-                    if i is not None:
-                        surv_idx.append(i)
-                        surv_w.append(w)
-                log_w_full[surv_idx] = surv_w
-            self._update_latent_temperature(r_full, log_w_full)
-
         self.samples = self.convert_to_samples(self.x, plot=plot)
-        if pilot:
-            self.population_acceptance = n_accepted / max(n_proposed, 1)
-            return
         if self._plot_pool and plot:
             self.plot_pool(self.samples)
 
@@ -1037,224 +846,9 @@ class FlowProposal(BaseFlowProposal):
         else:
             self.pool_log_excess = None
         self.population_acceptance = n_accepted / n_proposed
-        lost = getattr(self, "_population_cap_lost_mass", None)
-        if getattr(self, "population_weight_cap_mass", None) and lost:
-            logger.info(
-                "Population weight cap lowered to fill the pool within "
-                "max_samples (heavy-tailed weights): %.2g of the support's "
-                "prior mass under-sampled (target %.2g)",
-                lost,
-                self.population_weight_cap_mass,
-            )
-            self._population_cap_lost_mass = None
         self.populated_count += 1
         self.populated = True
         self._checked_population = False
-
-    #: State of the pool, kept across a pilot population
-    _pool_state = (
-        "x",
-        "samples",
-        "indices",
-        "populated",
-        "population_acceptance",
-        "pool_log_excess",
-        "population_clipped_share",
-        "_population_cap_lost_mass",
-    )
-
-    def log_support_mass(self, worst_point, n_samples=5000, rounds=3):
-        """Log prior mass of the region the pool is drawn from, without a
-        likelihood evaluation.
-
-        With a cap ``c`` on the weights ``w = p / q`` (a log-proposal
-        threshold relative to the prior, in clip mode), a flow draw enters
-        the pool with probability ``min(w, c) / c``, so the share of the
-        draws that do is ``M / c``, with ``M`` the integral of ``min(p, c
-        q)``: the prior mass of the capped support. The pool is spread over
-        that mass, so the acceptance of its points by the likelihood is the
-        live points' prior volume over ``M``: of two flows compared on the
-        same live points, the one with the larger ``M`` is accepted less
-        often, by their ratio.
-
-        ``rounds`` pilot pools of ``n_samples`` points are drawn (anything
-        updated from a pool, such as the draw weights of a mixture, settles
-        over the first ones) and the last is measured. The pool in use, if
-        any, is left as it was.
-
-        Returns
-        -------
-        float or None
-            ``ln M``; None when the truncation sets no cap on the weights
-            (or needs the likelihood), or no pilot point was drawn.
-        """
-        scheme = self._truncation_scheme
-        if scheme.requires_log_likelihood:
-            return None
-        missing = object()
-        state = {k: getattr(self, k, missing) for k in self._pool_state}
-        history = getattr(self, "population_truncation_history", None)
-        n_history = len(history) if history is not None else 0
-        try:
-            for _ in range(max(int(rounds), 1)):
-                self.populate(
-                    worst_point, n_samples=n_samples, plot=False, pilot=True
-                )
-            log_cap = scheme.log_weight_cap
-            acceptance = self.population_acceptance
-            n_drawn = len(self.x) if self.x is not None else 0
-        finally:
-            for k, v in state.items():
-                if v is missing:
-                    self.__dict__.pop(k, None)
-                else:
-                    setattr(self, k, v)
-            if history is not None:
-                del history[n_history:]
-        if not np.isfinite(log_cap) or not n_drawn or not acceptance:
-            return None
-        return float(np.log(acceptance) + log_cap)
-
-    def _latent_truncation_radius(self) -> float:
-        """Return the hard latent-space truncation radius, or ``inf``.
-
-        The ``latent_radius`` rule applies a fixed ``|z| <= threshold`` cut for
-        the batch just drawn; that threshold is the radius the reweighting must
-        assume when extrapolating to another temperature (the fraction of the
-        base density inside it, ``F_T``, then depends on the temperature). If
-        no ``latent_radius`` rule is active the latent space is untruncated.
-        """
-        rule = self._get_latent_radius_rule()
-        if rule is None:
-            return np.inf
-        threshold = getattr(rule, "threshold", np.nan)
-        if threshold is not None and np.isfinite(threshold):
-            return float(threshold)
-        fixed = getattr(rule, "fixed_radius", False)
-        if fixed is not False and np.isfinite(fixed):
-            return float(fixed)
-        return np.inf
-
-    def _draw_latent_efficiency(self, temperature, n):
-        """Rejection efficiency of a fresh batch drawn at ``temperature``.
-
-        Draws ``n`` latent samples at ``temperature``, pushes them through the
-        flow and the same truncation stages used by :meth:`populate`, and
-        returns ``mean(w) / max(w)`` with every draw lost to truncation /
-        prior bounds counted as zero weight. Returns ``-inf`` if the batch is
-        entirely rejected.
-        """
-        original = self.latent_temperature
-        self.latent_temperature = float(temperature)
-        try:
-            z_full = np.asarray(
-                self.sample_latent_distribution(n), dtype=float
-            )
-            n_drawn = z_full.shape[0]
-            z = self._truncation_scheme.apply_latent(self, z_full)
-            if not len(z):
-                return -np.inf
-            x, log_q, z = self.backward_pass(
-                z,
-                rescale=True,
-                return_z=True,
-                return_unit_hypercube=self.map_to_unit_hypercube,
-            )
-            if not len(x):
-                return -np.inf
-            x, log_q, z = self._truncation_scheme.apply_after_backward(
-                self, x, log_q, z
-            )
-            if not len(x):
-                return -np.inf
-            log_w = self.compute_weights(x, log_q)
-        finally:
-            self.latent_temperature = original
-
-        log_w = log_w[np.isfinite(log_w)]
-        if log_w.size < 2:
-            return -np.inf
-        # mean over *all* draws (lost ones contribute zero), divided by max.
-        log_eff = (
-            logsumexp(log_w) - np.log(n_drawn) - np.max(log_w)
-        )
-        return float(np.exp(log_eff))
-
-    def _update_latent_temperature(self, r, log_w) -> None:
-        """Update ``latent_temperature`` from the drawn batch.
-
-        A candidate temperature is proposed by retroactively reweighting the
-        just-completed batch within the secondary-ESS trust region
-        (:func:`nessai.utils.temperature.optimise_latent_temperature`). When
-        ``latent_temperature_validate`` is True the candidate (and, failing
-        that, the geometric midpoint) is only accepted if a *fresh* validation
-        batch drawn at that temperature has a higher rejection efficiency than
-        one drawn at the current temperature -- so the temperature never moves
-        to a value that is measurably worse.
-
-        No update is made until the flow has been trained more than
-        ``latent_temperature_warmup`` times, since the density model (and hence
-        the estimate) is unreliable early in the run.
-        """
-        if self.training_count <= self.latent_temperature_warmup:
-            self.latent_temperature_history.append(
-                self.latent_temperature or 1.0
-            )
-            return
-        # Keep zero-weight (-inf) draws: they represent samples lost to
-        # truncation / prior bounds and must count against the efficiency of a
-        # candidate temperature. Only genuine NaNs are dropped.
-        valid = ~np.isnan(log_w) & np.isfinite(r)
-        r, log_w = r[valid], log_w[valid]
-        if np.sum(np.isfinite(log_w)) < 2:
-            return
-        current = self.latent_temperature or 1.0
-        try:
-            result = optimise_latent_temperature(
-                log_w,
-                r,
-                int(self.latent_real_mask.sum()),
-                temperature=current,
-                radius=self._latent_truncation_radius(),
-                **self.latent_temperature_kwargs,
-            )
-        except RuntimeError as exc:
-            logger.warning("Latent-temperature adaptation skipped: %s", exc)
-            return
-        candidate = result["temperature"]
-
-        if not self.latent_temperature_validate:
-            self.latent_temperature = candidate
-            self.latent_temperature_history.append(candidate)
-            return
-
-        if np.isclose(candidate, current, rtol=1e-3):
-            self.latent_temperature_history.append(current)
-            return
-
-        n_val = self.latent_temperature_validation_size or self.drawsize
-        eff_current = self._draw_latent_efficiency(current, n_val)
-        eff_candidate = self._draw_latent_efficiency(candidate, n_val)
-        chosen = current
-        if eff_candidate > eff_current:
-            chosen = candidate
-        else:
-            midpoint = float(np.sqrt(current * candidate))
-            eff_mid = self._draw_latent_efficiency(midpoint, n_val)
-            if eff_mid > eff_current:
-                chosen = midpoint
-
-        logger.debug(
-            "Latent-temperature validation: current=%.4f (eff=%.4f), "
-            "candidate=%.4f (eff=%.4f) -> %.4f",
-            current,
-            eff_current,
-            candidate,
-            eff_candidate,
-            chosen,
-        )
-        self.latent_temperature = chosen
-        self.latent_temperature_history.append(chosen)
 
     def reset(self) -> None:
         """Reset the proposal."""
@@ -1268,16 +862,7 @@ class FlowProposal(BaseFlowProposal):
         return state
 
     def __setstate__(self, state):
-        # Back-fill the latent-temperature-adaptation attributes for resume
-        # files pickled before the feature existed: ``configure_population`` is
-        # not re-run on resume, and ``populate`` reads
-        # ``self.adapt_latent_temperature`` unconditionally.
-        state.setdefault("adapt_latent_temperature", False)
-        state.setdefault("latent_temperature_kwargs", {})
-        state.setdefault("latent_temperature_validate", True)
-        state.setdefault("latent_temperature_validation_size", None)
-        state.setdefault("latent_temperature_warmup", 2)
-        state.setdefault("latent_temperature_history", [])
+        # Back-fill attributes for resume files pickled before they existed
         state.setdefault("threshold_from_live_points", False)
         state.setdefault("current_live_points", None)
         state.setdefault("latent_distortion", None)

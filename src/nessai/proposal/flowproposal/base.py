@@ -1491,9 +1491,6 @@ class BaseFlowProposal(RejectionProposal):
             if self.update_poolsize:
                 self.update_poolsize_scale(self.ns_acceptance)
             n_samples = self.poolsize
-            if getattr(self, "max_next_poolsize", None):
-                n_samples = min(n_samples, self.max_next_poolsize)
-                self.max_next_poolsize = None
             while not self.populated:
                 self.populate(worst_point, n_samples=n_samples)
             self.populating = False

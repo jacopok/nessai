@@ -36,26 +36,14 @@ Where the run stops
 
 How long it takes
     ETA = time/eval x eval/it x iterations left, as logged.  The first two
-    are the long run of the retrain cycle
-    (:meth:`~nessai.samplers.retrain.RetrainDecision.long_run_breakdown`):
-    eval/it is 1 / acceptance averaged over a cycle of the retrain model
-    (the fresh acceptance it predicts now, decaying at its fitted rate
-    until the next training), time/eval the measured wall-clock cost of an
-    evaluation (all workers in parallel), pool drawing and the training
-    spread over the cycle included.  Both are assumed to stay: a later drop
-    of the acceptance is not foreseen.  Without the model (before the flow
-    proposal, in a partitioned run, or before it has fitted a decay) both
-    are measured over the last ``RATE_SPAN`` of -logX instead, but not from
-    before the model's first training: after its history is dropped for a
-    changed proposal (a migrated checkpoint), there is no ETA until the new
-    proposal has run for a while.  The
+    are measured over the last ``RATE_SPAN`` of -logX: eval/it is
+    1 / acceptance, time/eval the wall-clock cost of an evaluation (all
+    workers in parallel), pool drawing and training included.  Both are
+    assumed to stay: a later drop of the acceptance is not foreseen.  The
     iterations left are the -logX left times the iterations per unit of
-    -logX over that span.
-
-    A measurement over a short span is no substitute for the model: the
-    likelihood is evaluated a pool at a time, so a span shorter than a few
-    cycles holds a whole number of pools and of trainings, and its
-    eval/it and time/eval jump between reports.
+    -logX over that span.  The likelihood is evaluated a pool at a time and
+    a pool lasts about ``nlive ln 2`` iterations, so the span holds several
+    pools and trainings.
 
 A logged line reads e.g.::
 
@@ -74,9 +62,8 @@ from ..stopping_criteria import DifferenceLogEvidence
 
 #: -logX span over which the rise of the likelihood threshold is fitted.
 FIT_SPAN = 4.0
-#: -logX span over which the iterations per unit of -logX are measured, and
-#: the acceptance and the time per evaluation when the retrain model does not
-#: provide them.
+#: -logX span over which the iterations per unit of -logX, the acceptance and
+#: the time per evaluation are measured.
 RATE_SPAN = 4.0
 
 
@@ -159,9 +146,7 @@ def estimate_progress(sampler):
     -logX still to go, see :func:`remaining_log_volume`; NaN if it cannot
     be estimated, and also if the stopping criterion is not dlogZ),
     ``iterations`` (left), ``evaluations_per_iteration``,
-    ``seconds_per_evaluation``, ``from_model`` (whether those two come from
-    the retrain model, see the module's docstring) and ``seconds`` (the
-    sampling time left).  Quantities that cannot be measured yet are NaN.
+    ``seconds_per_evaluation`` and ``seconds`` (the sampling time left).  Quantities that cannot be measured yet are NaN.
     """
     dlogz_stop = isinstance(sampler.stopping_criterion, DifferenceLogEvidence)
     out = {
@@ -172,7 +157,6 @@ def estimate_progress(sampler):
         "iterations": np.nan,
         "evaluations_per_iteration": np.nan,
         "seconds_per_evaluation": np.nan,
-        "from_model": False,
         "seconds": np.nan,
     }
     h = sampler.history or {}
@@ -210,19 +194,9 @@ def estimate_progress(sampler):
 
     j = min(int(np.searchsorted(x, x[-1] - RATE_SPAN)), n - 2)
     d_it, d_x = its[-1] - its[j], x[-1] - x[j]
-    # the measured rate only since the retrain model's first training: with
-    # the model's history dropped (a changed proposal), the old proposal's
-    # evaluations are not this one's
-    k = max(j, int(np.searchsorted(its, _model_start(sampler))))
-    d_evals, d_t = evals[-1] - evals[k], t[-1] - t[k]
-    d_it_rate = its[-1] - its[k]
-    model = _model_rate(sampler)
-    if model is not None:
-        out["evaluations_per_iteration"] = model["evaluations_per_iteration"]
-        out["seconds_per_evaluation"] = model["seconds_per_evaluation"]
-        out["from_model"] = True
-    elif k < n - 1 and d_evals > 0 and d_it_rate > 0:
-        out["evaluations_per_iteration"] = d_evals / d_it_rate
+    d_evals, d_t = evals[-1] - evals[j], t[-1] - t[j]
+    if d_evals > 0 and d_it > 0:
+        out["evaluations_per_iteration"] = d_evals / d_it
         out["seconds_per_evaluation"] = d_t / d_evals
     if d_x > 0 and np.isfinite(out["remaining"]):
         out["iterations"] = out["remaining"] * d_it / d_x
@@ -232,29 +206,6 @@ def estimate_progress(sampler):
             * out["seconds_per_evaluation"]
         )
     return out
-
-
-def _decision(sampler):
-    """The sampler's retrain model, or None without one (or in a
-    partitioned run, whose regions have their own)."""
-    if getattr(sampler, "regions", None) is not None:
-        return None
-    return getattr(sampler, "retrain_decision", None)
-
-
-def _model_rate(sampler):
-    """The retrain model's long-run breakdown, or None without one."""
-    decision = _decision(sampler)
-    return None if decision is None else decision.long_run_breakdown()
-
-
-def _model_start(sampler):
-    """The iteration of the retrain model's first recorded training (-inf
-    without a model or a training)."""
-    episodes = getattr(_decision(sampler), "episodes", None)
-    if not isinstance(episodes, list) or not episodes:
-        return -np.inf
-    return episodes[0].start
 
 
 def format_duration(seconds):

@@ -236,9 +236,8 @@ class _Stop(Exception):
     pass
 
 
-@pytest.mark.parametrize("refit, pilot, called", [
-    (True, False, True), (False, False, False), (True, True, False)])
-def test_populate_refits_before_the_pool(refit, pilot, called):
+@pytest.mark.parametrize("refit, called", [(True, True), (False, False)])
+def test_populate_refits_before_the_pool(refit, called):
     proposal = create_autospec(FlowProposal)
     proposal.initialised = True
     proposal.branch_weights = True
@@ -248,7 +247,7 @@ def test_populate_refits_before_the_pool(refit, pilot, called):
     proposal._truncation_scheme = MagicMock()
     proposal._truncation_scheme.prepare.side_effect = _Stop
     with pytest.raises(_Stop):
-        FlowProposal.populate(proposal, None, n_samples=10, pilot=pilot)
+        FlowProposal.populate(proposal, None, n_samples=10)
     if called:
         proposal._update_branch_weights.assert_called_once_with(refit=True)
     else:

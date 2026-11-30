@@ -137,18 +137,6 @@ class _NSIntegralState(_BaseNSIntegralState):
         self.log_vols = [0.0]  # Volumes enclosed by contours
         self.nlive = []
         self.gradients = [0]
-        # prior volume of each dead point (log), in the order of ``logLs``
-        self.log_dx = []
-        # partitioned run (:meth:`split`): log-volume of each active region,
-        # and the retired regions' live points, added as dead points
-        self.region_logw = None
-        self.retired = dict(logL=[], log_dx=[], region=[])
-        self.threshold_logLs = None
-
-    @property
-    def partitioned(self):
-        """True once the prior has been split into regions."""
-        return getattr(self, "region_logw", None) is not None
 
     @property
     def log_evidence(self):
@@ -160,38 +148,10 @@ class _NSIntegralState(_BaseNSIntegralState):
         """The current error on the log-evidence."""
         return np.sqrt(self.info[-1] / self.base_nlive)
 
-    def _logt(self, nlive):
-        if self.expectation == "logt":
-            # <logt> approx -1 / N
-            return -1.0 / nlive
-        # <t> = N / (N + 1)
-        return -np.log1p(1 / nlive)
-
-    def _add_weight(self, Wt, logL):
-        """Add a dead point of log-weight ``Wt`` to the evidence and the
-        information."""
-        oldZ = self.logZ
-        self.logZ = np.logaddexp(self.logZ, Wt)
-        if np.isfinite(oldZ) and np.isfinite(self.logZ) and np.isfinite(logL):
-            info = (
-                np.exp(Wt - self.logZ) * logL
-                + np.exp(oldZ - self.logZ) * (self.info[-1] + oldZ)
-                - self.logZ
-            )
-            self.info.append(info)
-
-    def _active_logw(self):
-        values = list(self.region_logw.values())
-        return float(logsumexp(values)) if values else -np.inf
-
-    def increment(self, logL, nlive=None, region=None, stretch=1.0):
+    def increment(self, logL, nlive=None, stretch=1.0):
         """
         Increment the state of the evidence integrator
         Simply uses rectangle rule for initial estimate
-
-        In a partitioned run (:meth:`split`) ``region`` is the region the
-        dead point belongs to: only its volume shrinks, by ``1 / nlive``
-        with ``nlive`` that region's number of live points.
 
         ``stretch`` multiplies the step in ``-ln X`` (the clip-compression
         correction, :class:`~nessai.samplers.nestedsampler.NestedSampler`):
@@ -207,22 +167,17 @@ class _NSIntegralState(_BaseNSIntegralState):
             )
         if nlive is None:
             nlive = self.base_nlive
-        partitioned = getattr(self, "region_logw", None) is not None
-        if partitioned and region is None:
-            raise RuntimeError("A partitioned run needs the region")
 
         nlive = nlive / stretch if stretch != 1.0 else nlive
         self.nlive.append(nlive)
+        oldZ = self.logZ
         if self.expectation == "logt":
             # <logt> approx -1 / N
             logt = -1.0 / nlive
         else:
             # <t> = N / (N + 1)
             logt = -np.log1p(1 / nlive)
-        logw = self.region_logw[region] if partitioned else self.logw
-        log_dx = logw + np.log1p(-np.exp(logt))
-        Wt = log_dx + logL
-        oldZ = self.logZ
+        Wt = self.logw + logL + np.log1p(-np.exp(logt))
         self.logZ = np.logaddexp(self.logZ, Wt)
         # Update information estimate
         if np.isfinite(oldZ) and np.isfinite(self.logZ) and np.isfinite(logL):
@@ -232,18 +187,9 @@ class _NSIntegralState(_BaseNSIntegralState):
                 - self.logZ
             )
             self.info.append(info)
-        if not hasattr(self, "log_dx"):
-            self.log_dx = []
-        self.log_dx.append(log_dx)
-        if partitioned:
-            self.log_dx_region.append(region)
 
         # Update history
-        if partitioned:
-            self.region_logw[region] += logt
-            self.logw = self._active_logw()
-        else:
-            self.logw += logt
+        self.logw += logt
         self.logLs.append(logL)
         self.log_vols.append(self.logw)
         if self.track_gradients:
@@ -276,146 +222,11 @@ class _NSIntegralState(_BaseNSIntegralState):
         log_x = self.logw + np.cumsum(logt)
         return log_x
 
-    # -- partitioned runs ---------------------------------------------------
-    def split(self, parent, children, log_shares):
-        """Split the volume of region ``parent`` into ``children``.
-
-        Each child gets ``log_shares[i]`` of the parent's current volume
-        (natural log, the shares summing to one). Before the first split the
-        whole run is the region ``parent``.
-        """
-        if not self.partitioned:
-            self.region_logw = {parent: float(self.logw)}
-            self.retired = dict(logL=[], log_dx=[], region=[])
-            self.log_dx_region = [None] * len(getattr(self, "log_dx", []))
-        if parent not in self.region_logw:
-            raise ValueError(f"Region {parent} is not active")
-        log_shares = np.asarray(log_shares, dtype=float)
-        if len(children) != len(log_shares):
-            raise ValueError("One share per child")
-        if not np.isclose(logsumexp(log_shares), 0.0, atol=1e-9):
-            raise ValueError("The shares must sum to one")
-        logw = self.region_logw.pop(parent)
-        for child, log_share in zip(children, log_shares):
-            if child in self.region_logw:
-                raise ValueError(f"Region {child} already exists")
-            self.region_logw[child] = logw + float(log_share)
-        self.logw = self._active_logw()
-
-    def retire(self, region, logLs):
-        """Close ``region``: its live points ``logLs`` become dead points
-        with the volumes of the final live points of a run (``nlive`` from
-        ``len(logLs)`` down to 1), and the rest of its volume, below the last
-        of them, is given to that last point.
-
-        The entries are kept apart from :attr:`logLs`, which stays in the
-        order of the iterations; :meth:`finalise` merges them.
-        """
-        logLs = np.sort(np.asarray(logLs, dtype=float))
-        logw = self.region_logw.pop(region)
-        n = len(logLs)
-        for i, logL in enumerate(logLs):
-            logt = self._logt(n - i)
-            log_dx = logw + np.log1p(-np.exp(logt))
-            logw += logt
-            if i == n - 1:
-                # the volume left inside the last contour
-                log_dx = np.logaddexp(log_dx, logw)
-            self._add_weight(log_dx + logL, logL)
-            self.retired["logL"].append(float(logL))
-            self.retired["log_dx"].append(float(log_dx))
-            self.retired["region"].append(region)
-        self.logw = self._active_logw()
-
-    def region_log_evidence(self):
-        """Evidence of each region's dead points (log), keyed by region;
-        ``None`` holds the points from before the first split."""
-        regions = list(self.log_dx_region) + list(self.retired["region"])
-        log_w = np.concatenate(
-            [
-                np.asarray(self.log_dx, dtype=float)
-                + np.asarray(self._kill_logLs()[1:], dtype=float),
-                np.asarray(self.retired["log_dx"], dtype=float)
-                + np.asarray(self.retired["logL"], dtype=float),
-            ]
-        )
-        out = {}
-        for r in dict.fromkeys(regions):
-            mask = np.array([q == r for q in regions], dtype=bool)
-            out[r] = float(logsumexp(log_w[mask]))
-        return out
-
-    def _kill_logLs(self):
-        return (
-            self.threshold_logLs
-            if getattr(self, "threshold_logLs", None) is not None
-            else self.logLs
-        )
-
-    def finalise_partitioned(self, live_logLs=None):
-        """Merge the dead points of a partitioned run in likelihood order.
-
-        ``live_logLs`` maps each still-active region to its live points'
-        log-likelihoods, which are retired first. Rebuilds :attr:`logLs` and
-        :attr:`log_vols` (the volume above each point, the sum over the
-        regions) and the evidence by the rectangle rule (each point's own
-        volume times its likelihood), and returns the permutation that sorts
-        the dead points, in the order of the iterations followed by the
-        retired points.
-        """
-        for region, logLs in (live_logLs or {}).items():
-            self.retire(region, logLs)
-        if self.region_logw:
-            raise RuntimeError(
-                f"Regions {list(self.region_logw)} are still active"
-            )
-        self.threshold_logLs = list(self.logLs)
-        logL = np.concatenate(
-            [np.asarray(self.logLs[1:], dtype=float), self.retired["logL"]]
-        )
-        log_dx = np.concatenate(
-            [np.asarray(self.log_dx, dtype=float), self.retired["log_dx"]]
-        )
-        order = np.argsort(logL, kind="stable")
-        logL, log_dx = logL[order], log_dx[order]
-        # volume above point k: the sum of the volumes of the points after it
-        above = np.logaddexp.accumulate(log_dx[::-1])[::-1]
-        log_vols = np.concatenate([above[1:], [-np.inf]])
-        self.logLs = [-np.inf] + logL.tolist()
-        self.log_vols = [float(above[0])] + log_vols.tolist()
-        self._sorted_log_dx = log_dx
-        self.set_partitioned_nlive()
-        if self.track_gradients:
-            with np.errstate(divide="ignore", invalid="ignore"):
-                grad = np.diff(self.logLs) / np.diff(self.log_vols)
-            grad = np.where(np.isfinite(grad), grad, 0.0)
-            self.gradients = [0] + grad.tolist()
-        log_w = logL + log_dx
-        self.logZ = float(logsumexp(log_w))
-        p = np.exp(log_w - self.logZ)
-        self.info.append(float(np.sum(p * logL) - self.logZ))
-        self._finalised_partitioned = True
-        return order
-
-    def set_partitioned_nlive(self):
-        """Set :attr:`nlive` of a finalised partitioned run to the number
-        of live points that gives each merged point its volume, for code
-        that rebuilds the weights from it (:func:`nessai.posterior.
-        compute_weights`, as nessai-bilby does): the renormalised weights
-        are then those of the rectangle rule. The last point has 1, as at
-        the end of an unsplit run."""
-        log_vols = np.asarray(self.log_vols, dtype=float)
-        with np.errstate(divide="ignore"):
-            logt = log_vols[1:-1] - log_vols[:-2]
-        self.nlive = (-1.0 / logt).tolist() + [1.0]
-
     def finalise(self):
         """
         Compute the final evidence with more accurate integrator
         Call at end of sampling run to refine estimate
         """
-        if getattr(self, "_finalised_partitioned", False):
-            return self.logZ
         # Trapezoidal rule
         # Extra point represents X=0 and assume max(L) = L[-1]
         self.logZ = log_integrate_log_trap(
@@ -443,10 +254,7 @@ class _NSIntegralState(_BaseNSIntegralState):
         plt.grid(which="both")
         plt.xlabel("log prior-volume")
         plt.ylabel("log-likelihood")
-        # a partitioned run's last volume is exactly zero (log -inf)
-        log_vols = np.asarray(self.log_vols, dtype=float)
-        log_vols = log_vols[np.isfinite(log_vols)]
-        plt.xlim([log_vols.min(), log_vols.max()])
+        plt.xlim([self.log_vols[-1], self.log_vols[0]])
 
         if filename is not None:
             fig.savefig(filename, bbox_inches="tight")
@@ -458,8 +266,6 @@ class _NSIntegralState(_BaseNSIntegralState):
     @property
     def log_posterior_weights(self):
         """Compute the log-posterior weights."""
-        if getattr(self, "_finalised_partitioned", False):
-            return np.asarray(self.logLs[1:]) + self._sorted_log_dx - self.logZ
         log_L = np.array(self.logLs + [self.logLs[-1]])
         log_vols = np.array(self.log_vols + [-np.inf])
         log_Z = log_integrate_log_trap(log_L, log_vols)
@@ -482,25 +288,11 @@ class _INSIntegralState(_BaseNSIntegralState):
         self._weights_ns = None
         self._weights_lp = None
         self._weights = None
-        # log 1/p per sample (thinned stores): None means every p = 1
-        self._log_r = None
-        self._log_r_ns = None
-        self._log_r_lp = None
-
-    @staticmethod
-    def _log_count(weights, log_r):
-        """log of the number of draws the samples stand for: sum(1/p)."""
-        if log_r is None:
-            return np.log(weights.size)
-        return logsumexp(log_r)
 
     @property
     def logZ(self) -> float:
         """The current log-evidence."""
-        log_n = getattr(self, "_log_n_draws", None)
-        if log_n is None:
-            return self._logZ - np.log(self._n)
-        return self._logZ - log_n
+        return self._logZ - np.log(self._n)
 
     log_evidence = logZ
     """Alias for logZ"""
@@ -525,16 +317,12 @@ class _INSIntegralState(_BaseNSIntegralState):
         """Log-evidence in the live points."""
         if self._weights_lp is None:
             raise RuntimeError("Live points are not set")
-        return logsumexp(self._weights_lp) - self._log_count(
-            self._weights_lp, getattr(self, "_log_r_lp", None)
-        )
+        return logsumexp(self._weights_lp) - np.log(self._weights_lp.size)
 
     @property
     def log_evidence_nested_samples(self) -> float:
         """Log-evidence in the nested samples"""
-        return logsumexp(self._weights_ns) - self._log_count(
-            self._weights_ns, getattr(self, "_log_r_ns", None)
-        )
+        return logsumexp(self._weights_ns) - np.log(self._weights_ns.size)
 
     @property
     def fractional_error(self) -> float:
@@ -569,9 +357,6 @@ class _INSIntegralState(_BaseNSIntegralState):
         self,
         nested_samples: np.ndarray,
         live_points: Optional[np.ndarray] = None,
-        log_r_ns: Optional[np.ndarray] = None,
-        log_r_lp: Optional[np.ndarray] = None,
-        log_n_draws: Optional[float] = None,
     ) -> None:
         """Update the evidence.
 
@@ -599,21 +384,6 @@ class _INSIntegralState(_BaseNSIntegralState):
             self._weights_lp = None
         self._logZ = logsumexp(self._weights)
         self._n = self._weights.size
-        self._log_r_ns, self._log_r_lp = log_r_ns, log_r_lp
-        self._log_n_draws = log_n_draws
-        if log_r_ns is None and log_r_lp is None:
-            self._log_r = None
-        else:
-            parts = [
-                np.zeros(self._weights_ns.size) if log_r_ns is None
-                else np.asarray(log_r_ns, float)
-            ]
-            if self._weights_lp is not None:
-                parts.append(
-                    np.zeros(self._weights_lp.size) if log_r_lp is None
-                    else np.asarray(log_r_lp, float)
-                )
-            self._log_r = np.concatenate(parts)
 
     def compute_log_evidence_ratio(self, ns_only: bool = False) -> float:
         """
@@ -668,33 +438,18 @@ class _INSIntegralState(_BaseNSIntegralState):
             the evidence.
         """
         n = self._n
-        # Standard error sqrt(Var[Z] / n), relative to Z: computed on the
-        # weights divided by Z so that it cannot overflow at large ln L.
-        # A thinned store (counts c = 1/p) uses the ratio estimator's
-        # sum((r - c)^2) / (sum c)^2, which is the same for c = 1.
-        r = np.exp(np.asarray(self._weights, dtype=float) - self.logZ)
-        log_r = getattr(self, "_log_r", None)
-        if log_r is None:
-            u_rel = np.sqrt(np.sum((r - 1) ** 2) / (n * (n - 1)))
-        else:
-            # thinned (sample i kept with p_i = 1/c_i, r_i includes c_i):
-            # the draws' scatter, estimated from the kept samples, plus the
-            # thinning's own variance sum(r_i^2 (1 - p_i)), over N draws
-            c = np.exp(log_r)
-            n_draws = np.exp(self._log_n_draws)
-            var = np.sum((r - c) ** 2 / c) * n_draws / (n_draws - 1)
-            var += np.sum(r**2 * (1 - 1 / c))
-            u_rel = np.sqrt(var) / n_draws
+        Z_hat = np.exp(self.logZ, dtype=np.longdouble)
+        Z = np.exp(self._weights, dtype=np.longdouble)
+        # Standard error sqrt(Var[Z] / n)
+        u = np.sqrt(np.sum((Z - Z_hat) ** 2) / (n * (n - 1)))
         if log_evidence:
             # sigma[ln Z] = |sigma[Z] / Z|
-            return float(u_rel)
+            return float(np.abs(u / Z_hat))
         else:
-            return u_rel * np.exp(self.logZ, dtype=np.longdouble)
+            return u
 
 
-def log_evidence_from_ins_samples(
-    samples: np.ndarray, log_r: Optional[np.ndarray] = None
-) -> float:
+def log_evidence_from_ins_samples(samples: np.ndarray) -> float:
     """Compute the log-evidence for a given set of samples from the importance
     nested sampler.
 
@@ -709,5 +464,4 @@ def log_evidence_from_ins_samples(
     float
         The log-evidence
     """
-    log_n = np.log(len(samples)) if log_r is None else logsumexp(log_r)
-    return logsumexp(samples["logL"] + samples["logW"]) - log_n
+    return logsumexp(samples["logL"] + samples["logW"]) - np.log(len(samples))
