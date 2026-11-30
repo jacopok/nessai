@@ -2,7 +2,6 @@
 Discrete group-mixture flow extension for nessai.
 """
 
-import contextlib
 import copy
 import logging
 import math
@@ -280,7 +279,6 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         curvature_shear=None,
         mode_shift=None,
         curvature_shear_powers=None,
-        group_summed=False,
     ):
         super().__init__()
         self.base_flow = base_flow
@@ -533,12 +531,6 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         self.register_buffer(
             "_mode_shift", torch.zeros(group_size, num_features)
         )
-        self.group_summed = bool(group_summed)
-        if self.group_summed and self.mode_shift:
-            raise ValueError(
-                "group_summed needs one canonical density for every group "
-                "element: no mode_shift."
-            )
 
         # Optional symmetry of the base frame: an isometry ``h`` of the
         # base-frame coordinates ``t`` (with ``h`` of unit Jacobian) whose
@@ -1775,64 +1767,6 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
             ratio_max=float(ratio.max()),
         )
 
-    # Group-summed density (``group_summed``): the density of a point is the
-    # canonical density at its canonical representative alone, ``q(x) =
-    # q0(g_x^-1 x) |d(g_x^-1 x)/dx|``, without the element weights -- the
-    # mixture summed over the orbit, ``sum_g q_mix(g x)`` (the weights sum
-    # to one). It is the density of draws whose element is not drawn but
-    # follows from the canonical point: the ``cell_router``'s (the identity
-    # without one). A router that sends every canonical point to the one
-    # element mapping it into a fixed fundamental domain ``C`` of the same
-    # group (a group cell: a run restricted to one image) makes the draws
-    # cover ``C`` exactly once, so this is their exact density on ``C`` (the
-    # caller restricts it to ``C``): one flow, no element weights. Each
-    # density is then the same at every element, so no mode_shift.
-    #: plain class defaults (wrappers pickled before the option have neither)
-    group_summed = False
-    #: ``callable(canon [n, d]) -> [n]`` element of each canonical point
-    #: (-1: none, the point dropped), set by the proposal around its draws
-    cell_router = None
-    #: share of the last routed draws the router sent nowhere
-    _last_unrouted_fraction = 0.0
-
-    def _log_element_weight(self, modes):
-        """``log pi`` of the elements ``modes`` in the density (0 with
-        ``group_summed``)."""
-        w = self.proposal_weights[modes]
-        return torch.zeros_like(w) if self.group_summed else torch.log(w)
-
-    def _draw_modes(self, n):
-        """The group element of each of ``n`` draws, drawn before the base
-        point is destandardised (it sets the mode shift's centre); ``None``
-        with ``group_summed`` (see :meth:`_routed`)."""
-        if self.group_summed:
-            return None
-        return Categorical(probs=self.proposal_weights).sample((n,))
-
-    def _routed(self, canon, modes):
-        """``(modes, unrouted)``: ``modes`` as drawn, or with
-        ``group_summed`` the ``cell_router``'s element of each canonical
-        point (the identity without a router); ``unrouted`` marks the points
-        the router sends nowhere (``None`` if there are none)."""
-        if modes is not None:
-            return modes, None
-        n = canon.shape[0]
-        router = self.cell_router
-        if router is None or n == 0:
-            return torch.zeros(n, dtype=torch.long, device=canon.device), None
-        modes = torch.as_tensor(
-            router(canon), dtype=torch.long, device=canon.device
-        )
-        if modes.shape != (n,):
-            raise RuntimeError(
-                f"cell_router gave {tuple(modes.shape)} elements for {n} points"
-            )
-        bad = modes < 0
-        self._last_unrouted_fraction = float(bad.float().mean())
-        if not bool(bad.any()):
-            return modes, None
-        return modes.clamp_min(0), bad
-
     def _branch_log_probs(self, x, context=None):
         """Return ``base_lp(g_k^-1 x) + log pi_k`` for every group element: ``[K, B]``.
 
@@ -1846,10 +1780,7 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         pre, conj_logdet = self._preimages(x)
         # kept for :meth:`_assign_branch` on the same tensor (see there)
         self._branch_memo = (x, pre, None)
-        w = self.proposal_weights
-        log_pi = (
-            torch.zeros_like(w) if self.group_summed else torch.log(w)
-        ).unsqueeze(1).expand(k, b)
+        log_pi = torch.log(self.proposal_weights).unsqueeze(1).expand(k, b)
         flat_pre = pre.reshape(k * b, -1)
         flat_modes = torch.arange(k, device=x.device).repeat_interleave(b)
         flat_conj = conj_logdet.reshape(k * b)
@@ -1919,7 +1850,7 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
                 if failed > 10:
                     raise
                 continue
-            modes = self._draw_modes(m)
+            modes = Categorical(probs=self.proposal_weights).sample((m,))
             t = self._fold_symmetry(
                 self._fold_reflect(self._destandardise(u, modes))
             )
@@ -2091,7 +2022,7 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         """
         base_lp = self._base_log_prob(canon, modes, context=context)
         log_q = (
-            self._log_element_weight(modes)
+            torch.log(self.proposal_weights[modes])
             + base_lp
             + self._canon_log_det(modes)
             + conj_logdet
@@ -2153,20 +2084,19 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         if self._truncate:
             return self._sample_and_log_prob_truncated(num_samples, context)
         u = self._base_flow_sample(num_samples, context=context)
-        modes = self._draw_modes(num_samples)
+        modes = Categorical(probs=self.proposal_weights).sample(
+            (num_samples,)
+        )
         t = self._fold_symmetry(
             self._fold_reflect(self._destandardise(u, modes))
         )
         canon, _ = self._base_to_canon(t)
-        modes, unrouted = self._routed(canon, modes)
         x, fwd_logdet = self._apply_group_action(
             canon, modes, inverse=False
         )
         log_q = self._mixture_log_prob_from_canonical(
             canon, modes, x, -fwd_logdet, context
         )
-        if unrouted is not None:
-            log_q = log_q.masked_fill(unrouted, -float("inf"))
         return x, log_q
 
     def _sample_and_log_prob_truncated(self, num_samples, context=None):
@@ -2194,7 +2124,7 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
                 )
             n_draw = int(math.ceil(need / z_guess * 1.3)) + 32
             u = self._base_flow_sample(n_draw, context=context)
-            modes = self._draw_modes(n_draw)
+            modes = Categorical(probs=self.proposal_weights).sample((n_draw,))
             t = self._fold_symmetry(
                 self._fold_reflect(self._destandardise(u, modes))
             )
@@ -2204,15 +2134,7 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
             n_kept_tot += int(in_dom.sum())
             if not bool(in_dom.any()):
                 continue
-            canon_k = canon[in_dom]
-            modes_k, unrouted = self._routed(
-                canon_k, None if modes is None else modes[in_dom]
-            )
-            if unrouted is not None:
-                # on a seam of the router's cell: measure zero
-                canon_k, modes_k = canon_k[~unrouted], modes_k[~unrouted]
-                if not canon_k.shape[0]:
-                    continue
+            canon_k, modes_k = canon[in_dom], modes[in_dom]
             x, fwd_logdet = self._apply_group_action(
                 canon_k, modes_k, inverse=False
             )
@@ -2275,7 +2197,9 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         # Jacobian: the *physical* group action is assumed measure
         # preserving, and the prime-space conjugation Jacobian is carried in
         # ``fwd_logdet``.
-        modes = self._draw_modes(z.shape[0])
+        modes = Categorical(probs=self.proposal_weights).sample(
+            (z.shape[0],)
+        )
 
         u, _ = self.base_flow.inverse(self._distort_latent(z), context=context)
         if self.heavy_kernel is not None:
@@ -2286,7 +2210,6 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
             self._fold_reflect(self._destandardise(u, modes))
         )
         canon, _ = self._base_to_canon(t)
-        modes, unrouted = self._routed(canon, modes)
         x, fwd_logdet = self._apply_group_action(
             canon, modes, inverse=False
         )
@@ -2297,9 +2220,6 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         log_q = self._mixture_log_prob_from_canonical(
             canon, modes, x, -fwd_logdet, context
         )
-        if unrouted is not None:
-            # a non-finite log_j: backward_pass discards the draw
-            log_q = log_q.masked_fill(unrouted, -float("inf"))
         if context is None:
             # the group element of every draw, for :meth:`element_lookup`
             self._element_cache = dict(
@@ -2340,7 +2260,7 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
             (element,) = element
         pre, conj_logdet = self._apply_group_action(x, element, inverse=True)
         lp = (
-            self._log_element_weight(element)
+            torch.log(self.proposal_weights[element])
             + self._base_log_prob(pre, element, context=context)
             + self._canon_log_det(element)
             + conj_logdet
@@ -2385,33 +2305,6 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         self.base_flow.end_iteration()
 
 
-def group_mixture_wrappers(module):
-    """The :class:`DiscreteGroupMixtureFlowWrapper` modules of a flow model
-    (the experts of a clustered mixture, its background expert, the wrapper
-    inside a heavy-kernel blend)."""
-    if module is None:
-        return []
-    return [
-        m for m in module.modules()
-        if isinstance(m, DiscreteGroupMixtureFlowWrapper)
-    ]
-
-
-@contextlib.contextmanager
-def cell_router_installed(module, router):
-    """Install ``router`` as the ``cell_router`` of every group-summed
-    wrapper of ``module`` for the duration of the block (it is never
-    pickled or copied with the model)."""
-    wrappers = [w for w in group_mixture_wrappers(module) if w.group_summed]
-    for w in wrappers:
-        w.cell_router = router
-    try:
-        yield wrappers
-    finally:
-        for w in wrappers:
-            w.cell_router = None
-
-
 class GroupMixtureFlowModel(FlowModel):
     """FlowModel that builds a :class:`DiscreteGroupMixtureFlowWrapper`.
 
@@ -2449,9 +2342,6 @@ class GroupMixtureFlowModel(FlowModel):
     curvature_shear_powers = None
     #: See :class:`DiscreteGroupMixtureFlowWrapper` ``mode_shift``.
     mode_shift = None
-    #: See :class:`DiscreteGroupMixtureFlowWrapper` ``group_summed`` (also
-    #: ``flow_config["group_summed"]``).
-    group_summed = False
 
     def initialise(self):
         """Initialise the model and optimiser via :meth:`get_model`."""
@@ -2549,11 +2439,6 @@ class GroupMixtureFlowModel(FlowModel):
         )
         if not isinstance(mode_shift, (list, tuple)):
             mode_shift = None
-        group_summed = bool(
-            config_clean.pop(
-                "group_summed", getattr(self, "group_summed", False)
-            )
-        )
         if not isinstance(circular_parameters, (list, tuple)):
             circular_parameters = None
         if circular_parameters:
@@ -2610,7 +2495,6 @@ class GroupMixtureFlowModel(FlowModel):
             curvature_shear=curvature_shear,
             mode_shift=mode_shift,
             curvature_shear_powers=curvature_shear_powers,
-            group_summed=group_summed,
         )
 
 
@@ -2888,8 +2772,6 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
         k_shrink_patience=3,
         k_grow_patience=2,
         centroid_ema=None,
-        bg_expert=None,
-        bg_weight=0.0,
         freeze_min_size=None,
         importance_weights=False,
         warm_max_share=None,
@@ -2926,18 +2808,6 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
         # for all the others.
         self.importance_weights = bool(importance_weights)
         self.n_experts = len(experts)
-        # Optional always-on "background" expert: a full group-mixture flow
-        # trained every round on *all* the data (not routed), blended into the
-        # generative / density path at a fixed weight whenever ``k >= 2``.  It
-        # floors the mixture density everywhere the live points are, so no
-        # importance weight can blow up where the per-cluster experts leave
-        # off.  ``bg_weight == 0`` (the default) leaves ``_bg_expert is None``
-        # and every path byte-identical to the plain clustered mixture.
-        self._bg_expert = bg_expert if float(bg_weight) > 0.0 else None
-        self.register_buffer(
-            "_bg_weight", torch.tensor(float(bg_weight))
-        )
-        self.register_buffer("_bg_seen", torch.zeros((), dtype=torch.bool))
         # one switch for both levels: the experts' group-element weights
         # follow the same rule as the expert weights
         for e in self._all_experts():
@@ -3080,7 +2950,7 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
         """Copy per-expert branch bookkeeping and clustering state from a
         prior instance -- see
         :meth:`DiscreteGroupMixtureFlowWrapper._carry_over_group_state`.
-        Only the experts'/background's own ``base_flow`` parameters (reset by
+        Only the experts' own ``base_flow`` parameters (reset by
         ``get_model``) are meant to be discarded by ``--reset-flow``; the
         routing/clustering state is separate bookkeeping with the same
         argument for preserving it.
@@ -3103,12 +2973,9 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
                     "points) keeps its flow through the reset",
                     j, float(old.cluster_weights[j]),
                 )
-        if self._bg_expert is not None and old._bg_expert is not None:
-            self._bg_expert._carry_over_group_state(old._bg_expert)
         with torch.no_grad():
             self.cluster_weights.copy_(old.cluster_weights)
             self._n_active.copy_(old._n_active)
-            self._k_pinned = getattr(old, "_k_pinned", False)
             self._centroids.copy_(old._centroids)
             self._base_mu.copy_(old._base_mu)
             self._base_sd.copy_(old._base_sd)
@@ -3116,7 +2983,6 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
             self._k_grow_streak.copy_(old._k_grow_streak)
             self._clustering_seen.copy_(old._clustering_seen)
             self._pending_split_train.copy_(old._pending_split_train)
-            self._bg_seen.copy_(old._bg_seen)
             self._frozen.copy_(old._frozen)
             # only the kept experts' flows are carried over whole; the rest
             # are fresh and need a training pass before they may freeze
@@ -3160,48 +3026,6 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
         ts = (self._fold_to_base(x) - self._base_mu) / self._base_sd
         return torch.cdist(ts, self._centroids[:act]).argmin(dim=1)
 
-    @torch.no_grad()
-    def keep_expert_of(self, x, min_share=0.99):
-        """Collapse to the one expert that owns the points ``x`` (a region
-        of a partitioned run cut along this mixture's own routing): its flow
-        and canonical standardisation move to slot 0 and ``k`` drops to 1
-        at once, without the shrink hysteresis. Nothing changes unless
-        ``k >= 2`` and one expert owns at least ``min_share`` of ``x``.
-
-        Returns ``(expert, share)`` of the kept expert, else None.
-        """
-        act = int(self._n_active.item())
-        if act < 2 or not bool(self._clustering_seen) or not len(x):
-            return None
-        labels = self._route(x).cpu().numpy()
-        counts = np.bincount(labels, minlength=act)
-        j = int(np.argmax(counts))
-        share = float(counts[j] / len(labels))
-        if share < min_share:
-            return None
-        if j != 0:
-            src = self.experts[j]
-            self.experts[0].load_state_dict(src.state_dict())
-            self.experts[0]._domain_mass_seen = getattr(
-                src, "_domain_mass_seen", False
-            )
-            self._trained[0] = self._trained[j]
-        w = torch.zeros_like(self.cluster_weights)
-        w[0] = 1.0
-        self.cluster_weights.copy_(w)
-        self._proposal_weights.copy_(w)
-        self._proposal_weights_seen.fill_(False)
-        self._n_active.fill_(1)
-        # the region's cut already separates the experts: never re-split
-        self._k_pinned = True
-        self._frozen.zero_()
-        self._pending_split_train.fill_(False)
-        self._k_shrink_streak.zero_()
-        self._k_grow_streak.zero_()
-        self._centroids[1:].zero_()
-        self._cluster_cache = None
-        return j, share
-
     # -- densities -----------------------------------------------------
     def _active(self):
         """Experts contributing to the *generative / density* path.
@@ -3224,11 +3048,7 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
     def keeps_warm(self, j):
         """Whether expert ``j`` keeps its flow through a reset: it is
         frozen, or (``k >= 2``) it holds at most :attr:`warm_max_share` of the
-        live points.  A partition region's single expert (pinned by
-        :meth:`keep_expert_of`) always keeps its flow: the region only
-        shrinks, and a rebuilt flow would be starved of training points."""
-        if getattr(self, "_k_pinned", False) and j == 0:
-            return True
+        live points."""
         if self._n_active_experts() < 2 or j >= self._n_active_experts():
             return False
         if bool(self._frozen[j]):
@@ -3255,35 +3075,10 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
         for j, state in states.items():
             self.experts[j].load_state_dict(state)
 
-    def _bg_on(self):
-        """True when the background expert should contribute to the mixture.
-
-        Only for ``k >= 2``: at ``k == 1`` ``experts[0]`` is already the
-        full-data flow, so the background component would be redundant and the
-        (byte-identical) single-flow fast path is kept.
-        """
-        return (
-            self._bg_expert is not None
-            and float(self._bg_weight) > 0.0
-            and self._active() >= 2
-        )
-
     def _all_experts(self):
-        """Cluster experts plus the background expert (if any) -- for
-        lifecycle calls (param names, bridge, freeze, finalise, ...)."""
-        if self._bg_expert is None:
-            return list(self.experts)
-        return list(self.experts) + [self._bg_expert]
-
-    def _blend_bg(self, fg_log_prob, x, context=None):
-        """logaddexp the background density into a foreground log-prob."""
-        if not self._bg_on():
-            return fg_log_prob
-        w = float(self._bg_weight)
-        bg = self._bg_expert.log_prob(x, context=context)
-        return torch.logaddexp(
-            fg_log_prob + math.log1p(-w), bg + math.log(w)
-        )
+        """The cluster experts -- for lifecycle calls (param names, bridge,
+        freeze, finalise, ...)."""
+        return list(self.experts)
 
     @property
     def proposal_weights(self):
@@ -3306,7 +3101,7 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
             ],
             dim=0,
         )
-        return self._blend_bg(torch.logsumexp(lps, dim=0), x, context=context)
+        return torch.logsumexp(lps, dim=0)
 
     def base_distribution_log_prob(self, z, context=None):
         return self.experts[0].base_distribution_log_prob(z, context=context)
@@ -3353,7 +3148,7 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
 
     @property
     def supports_latent_components(self):
-        return not self._bg_on() and all(
+        return all(
             self.experts[j].supports_latent_components
             for j in range(self._active())
         )
@@ -3405,11 +3200,6 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
         if not self.importance_weights or x.shape[0] < min_points:
             return
         act = self._active()
-        if self._bg_on():
-            # the background expert covers all the data: the whole pool
-            self._bg_expert.update_proposal_weights(
-                x, floor=floor, min_points=min_points
-            )
         if act < 2:
             self.experts[0].update_proposal_weights(
                 x, floor=floor, min_points=min_points
@@ -3458,15 +3248,7 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
                 num_samples, context=context
             )
         dev = self.cluster_weights.device
-        n_bg = 0
-        if self._bg_on():
-            n_bg = int(
-                torch.binomial(
-                    torch.tensor(float(num_samples)),
-                    torch.tensor(float(self._bg_weight)),
-                ).item()
-            )
-        assign = self._draw_assignments(num_samples - n_bg, dev)
+        assign = self._draw_assignments(num_samples, dev)
         parts = []
         for j in range(act):
             nj = int((assign == j).sum())
@@ -3475,9 +3257,6 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
                     nj, context=context
                 )
                 parts.append(xj)
-        if n_bg:
-            xb, _ = self._bg_expert.sample_and_log_prob(n_bg, context=context)
-            parts.append(xb)
         x = torch.cat(parts, dim=0)
         x = x[torch.randperm(x.shape[0], device=x.device)]
         return x, self.log_prob(x, context=context)
@@ -3514,13 +3293,9 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
         # Recomputing ``log_q`` below from :meth:`log_prob` alone would
         # resurrect them with a small *finite* raw density -> a fat
         # importance-weight tail that collapses ``populate()``.  Carry the
-        # per-expert (and background) domain rejection through.
+        # per-expert domain rejection through.
         gen_out_of_domain = torch.zeros(n, dtype=torch.bool, device=z.device)
-        if self._bg_on():
-            use_bg = torch.rand(n, device=z.device) < float(self._bg_weight)
-        else:
-            use_bg = torch.zeros(n, dtype=torch.bool, device=z.device)
-        fg = (~use_bg).nonzero(as_tuple=True)[0]
+        fg = torch.arange(n, device=z.device)
         # each expert's own draws: its density there and their group element
         # are known from its inverse, so only the other experts search the
         # group for them
@@ -3544,10 +3319,6 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
                         own[j] = (
                             sub, lp_own, expert._element_cache["element"]
                         )
-        if bool(use_bg.any()):
-            xb, ljb = self._bg_expert.inverse(z[use_bg], context=context)
-            x[use_bg] = xb
-            gen_out_of_domain[use_bg] = ~torch.isfinite(ljb)
         # non-literal log_j: base_distribution_log_prob(z) - log_j == log q(x)
         # (as :meth:`log_prob`, keeping the per-expert densities and the
         # group element of every draw for :meth:`level_cache_lookup`)
@@ -3580,11 +3351,7 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
             elements.append(el)
             claimed.append(cl)
         lw = torch.log(self.proposal_weights[:act].clamp_min(1e-38))
-        log_q = self._blend_bg(
-            torch.logsumexp(torch.stack(lps) + lw[:, None], dim=0),
-            x,
-            context=context,
-        )
+        log_q = torch.logsumexp(torch.stack(lps) + lw[:, None], dim=0)
         if context is None:
             self._level_cache = dict(
                 z=z.detach().cpu().numpy(),
@@ -3610,10 +3377,9 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
     def level_cache_lookup(self, z):
         """The rows of the last :meth:`inverse` call that generated the
         latent points ``z`` (``[n, d]``), as ``(x, lps, element, claimed)``,
-        or ``None`` unless every row of ``z`` is found.  Lets
-        :meth:`GroupFlowProposalMixin.mixture_levels` reuse the per-expert
-        densities and group elements computed while sampling; the latent
-        rows identify the draws through the filters between the two."""
+        or ``None`` unless every row of ``z`` is found (for
+        :meth:`element_lookup`); the latent rows identify the draws through
+        the filters between the two."""
         cache = getattr(self, "_level_cache", None)
         if cache is None or z is None:
             return None
@@ -3657,9 +3423,7 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
             ],
             dim=0,
         )
-        return self._blend_bg(
-            torch.logsumexp(lps, dim=0), x, context=context
-        )
+        return torch.logsumexp(lps, dim=0)
 
     def freeze_transform(self):
         for e in self._all_experts():
@@ -3760,8 +3524,6 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
         k_cur = int(self._n_active.item())
         self._k_now = False
         k_want = self._k_want(t, ts, mu, sd)
-        if getattr(self, "_k_pinned", False):
-            k_want = 1
 
         if not bool(self._clustering_seen) or self._k_now:
             k = k_want
@@ -4167,11 +3929,6 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
                     sample_weights=(None if sw is None
                                     else sw if full else sw[lab == j]),
                 )
-        if self._bg_expert is not None and x.shape[0]:
-            # the background expert always tracks the full data
-            self._bg_expert.update_mixture_weights(
-                x, context=context, smoothing=smoothing, sample_weights=sw
-            )
 
     @torch.no_grad()
     def update_base_standardisation(self, x, context=None):
@@ -4185,8 +3942,6 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
                 self.experts[j].update_base_standardisation(
                     xj, context=context
                 )
-        if self._bg_expert is not None and x.shape[0]:
-            self._bg_expert.update_base_standardisation(x, context=context)
 
 
 class ClusteredGroupMixtureFlowModel(GroupMixtureFlowModel):
@@ -4208,10 +3963,6 @@ class ClusteredGroupMixtureFlowModel(GroupMixtureFlowModel):
     #: round: a training/validation split of a handful of points is
     #: meaningless (and a single training row has no valid batch size).
     min_expert_training_size = 5
-    # Weight of an always-on background expert (trained on all data, blended in
-    # at ``k >= 2``).  0 -> no background expert (default; byte-identical to the
-    # plain clustered mixture).
-    bg_weight = 0.0
     #: Wrapper class :meth:`get_model` builds for ``k >= 2``.  Subclasses set
     #: this to a :class:`ClusteredGroupMixtureFlowWrapper` subclass that
     #: overrides the clustering strategy (``_k_want`` / ``_labels_for_k``) --
@@ -4234,10 +3985,8 @@ class ClusteredGroupMixtureFlowModel(GroupMixtureFlowModel):
         early stop.
         """
         model = self.model
-        for e in [*getattr(model, "experts", []),
-                  getattr(model, "_bg_expert", None)]:
-            if e is not None:
-                e._last_training = None
+        for e in getattr(model, "experts", []):
+            e._last_training = None
         if not (
             isinstance(model, ClusteredGroupMixtureFlowWrapper)
             and model._n_active_experts() >= 2
@@ -4309,31 +4058,6 @@ class ClusteredGroupMixtureFlowModel(GroupMixtureFlowModel):
                     j, sub.shape[0], len(hj["loss"]),
                     min(hj["val_loss"]) if hj["val_loss"] else float("nan"),
                 )
-            if model._bg_expert is not None and samples.shape[0] >= 2:
-                self.model = model._bg_expert
-                self._optimiser = self.get_optimiser()
-                hb = super().train(
-                    np.ascontiguousarray(samples), plot=False,
-                    output=os.path.join(output, "expert_bg"), groups=groups,
-                    **kwargs,
-                )
-                history["loss"].append(hb["loss"])
-                history["val_loss"].append(hb["val_loss"])
-                sample_epochs += len(hb["loss"]) * samples.shape[0]
-                model._bg_seen.fill_(True)
-                model._bg_expert._last_training = dict(
-                    n=(samples.shape[0] if groups is None
-                       else len(np.unique(groups))),
-                    epochs=len(hb["loss"]),
-                    val_loss=min(hb["val_loss"]) if hb["val_loss"] else None,
-                )
-                logger.debug(
-                    "Clustered group mixture: background expert trained on "
-                    "%d pts (%d epochs, best val loss %.4g, blend weight %.3g)",
-                    samples.shape[0], len(hb["loss"]),
-                    min(hb["val_loss"]) if hb["val_loss"] else float("nan"),
-                    float(model._bg_weight),
-                )
         finally:
             self.model, self._optimiser = full_model, full_opt
         # ``loss`` holds one history per expert, so its length is not the
@@ -4356,12 +4080,6 @@ class ClusteredGroupMixtureFlowModel(GroupMixtureFlowModel):
         ]
         if k == 1:
             return experts[0]
-        bg_weight = float(getattr(self, "bg_weight", 0.0))
-        bg_expert = (
-            GroupMixtureFlowModel.get_model(self, config)
-            if bg_weight > 0.0
-            else None
-        )
         return getattr(
             self, "wrapper_cls", ClusteredGroupMixtureFlowWrapper
         )(
@@ -4373,8 +4091,6 @@ class ClusteredGroupMixtureFlowModel(GroupMixtureFlowModel):
             k_shrink_patience=getattr(self, "k_shrink_patience", 3),
             k_grow_patience=getattr(self, "k_grow_patience", 2),
             centroid_ema=getattr(self, "centroid_ema", None),
-            bg_expert=bg_expert,
-            bg_weight=bg_weight,
             freeze_min_size=getattr(self, "freeze_min_size", None),
             importance_weights=getattr(self, "importance_weights", False),
             warm_max_share=getattr(self, "warm_max_share", None),
@@ -4390,7 +4106,6 @@ def make_clustered_group_mixture_flow(
     k_shrink_patience=3,
     k_grow_patience=2,
     centroid_ema=None,
-    bg_weight=0.0,
     freeze_min_size=None,
     importance_weights=False,
     warm_max_share=None,
@@ -4435,7 +4150,6 @@ def make_clustered_group_mixture_flow(
     ClusteredCustom.centroid_ema = (
         None if centroid_ema is None else float(centroid_ema)
     )
-    ClusteredCustom.bg_weight = float(bg_weight)
     ClusteredCustom.freeze_min_size = (
         None if freeze_min_size is None else int(freeze_min_size)
     )
@@ -4507,25 +4221,6 @@ class GroupFlowProposalMixin:
             out[name] = array[:, i]
         return out
 
-    def restrict_to_region(self, live_points):
-        """A copy of this proposal starting a region of a partitioned run
-        (:meth:`nessai.samplers.nestedsampler.NestedSampler._clone_proposal`):
-        a clustered mixture whose experts the cut separated keeps only the
-        expert of the region's live points
-        (:meth:`ClusteredGroupMixtureFlowWrapper.keep_expert_of`)."""
-        model = getattr(self.flow, "model", None)
-        if model is None or not hasattr(model, "keep_expert_of"):
-            return None
-        # the leading rows are the live points (augmented copies follow)
-        x = self._training_data_as_prime_tensor(live_points)[: len(live_points)]
-        kept = model.keep_expert_of(x)
-        if kept is not None:
-            logger.info(
-                "Region proposal: keeps expert %d (%.3f of its live points)",
-                *kept,
-            )
-        return kept
-
     def _refresh_group_affine_map(self):
         """Backwards-compatible alias for :meth:`_refresh_group_coordinate_bridge`."""
         self._refresh_group_coordinate_bridge()
@@ -4560,79 +4255,6 @@ class GroupFlowProposalMixin:
                 device=device,
             )
         )
-
-    def mixture_levels(self, x, log_q, z=None):
-        """Candidate (piece, level) of every point of ``x``, one per expert.
-
-        A piece is an (expert, group element) pair -- index
-        ``expert * group_size + element`` -- with weight ``pi = expert weight
-        * element weight`` in the generative path.  Its level at ``x`` is the
-        density of the piece's own flow there, ``log q_j(x) - log pi`` in the
-        mixture's space, carried over to ``log_q``'s space by the Jacobian
-        ``log_q - log q_mixture``.  The experts overlap (``q`` is the
-        weighted sum over them), so every expert gives a candidate; a piece
-        of zero weight cannot make the point and gets level ``-inf``.  A
-        point no element of an expert claims gets piece ``-1`` and that
-        expert's unweighted density.  Used by the ``log_level_threshold``
-        truncation rule.  Returns two ``(n, k)`` arrays.
-
-        With ``z``, the latent points that generated ``x`` in the flow's last
-        :meth:`inverse` call, the per-expert densities and group elements
-        computed there are reused rather than recomputed.
-        """
-        log_q = np.asarray(log_q, dtype=float)
-        model = getattr(self.flow, "model", None)
-        n = len(x)
-        if model is None or not hasattr(model, "_assign_branch") or not n:
-            return np.zeros((n, 1), dtype=int), log_q.reshape(n, 1)
-        experts = getattr(model, "experts", None)
-        clustered = experts is not None and model._active() > 1
-        cached = None
-        if clustered and z is not None and hasattr(model, "level_cache_lookup"):
-            cached = model.level_cache_lookup(z)
-        if cached is not None:
-            xp, cached_lps, cached_element, cached_claimed = cached
-        else:
-            xp = self._training_data_as_prime_tensor(x)[:n]
-        with torch.no_grad():
-            if clustered:
-                act = model._active()
-                wrappers = [experts[j] for j in range(act)]
-                log_w = torch.log(model.proposal_weights[:act])
-                if cached is not None:
-                    lps = cached_lps
-                else:
-                    lps = torch.stack([e.log_prob(xp) for e in wrappers])
-                log_qm = model._blend_bg(
-                    torch.logsumexp(lps + log_w[:, None], dim=0), xp
-                )
-            else:
-                wrappers = [experts[0] if experts is not None else model]
-                log_w = torch.zeros(1, dtype=xp.dtype, device=xp.device)
-                log_qm = None
-            pieces, levels = [], []
-            for j, wrapper in enumerate(wrappers):
-                if cached is not None:
-                    element, claimed = cached_element[j], cached_claimed[j]
-                else:
-                    element, _, claimed = wrapper._assign_branch(xp)
-                log_el = torch.where(
-                    claimed,
-                    wrapper._log_element_weight(element),
-                    torch.zeros(n, dtype=xp.dtype, device=xp.device),
-                )
-                log_pi = log_w[j] + log_el
-                if clustered:
-                    lvl = lps[j] - log_el - log_qm
-                else:
-                    lvl = -log_el
-                piece = j * model.group_size + element
-                piece = torch.where(claimed, piece, torch.full_like(piece, -1))
-                pieces.append(piece.cpu().numpy())
-                lvl = lvl.cpu().numpy().astype(float) + log_q
-                lvl[~np.isfinite(log_pi.cpu().numpy())] = -np.inf
-                levels.append(lvl)
-        return np.stack(pieces, axis=1), np.stack(levels, axis=1)
 
     def _training_data_as_prime_tensor(self, x):
         x_prime, _ = self.rescale(x.copy())
@@ -4857,8 +4479,6 @@ class GroupFlowProposalMixin:
         else:
             k = model._n_active_experts()
             parts = [(f"  expert {j}", experts[j]) for j in range(k)]
-            if getattr(model, "_bg_on", lambda: False)():
-                parts.append(("  background expert", model._bg_expert))
             head = f"Group mixture: {k} expert{'s' if k != 1 else ''}"
             if k > 1:
                 w = model.cluster_weights[:k].cpu().numpy()
@@ -4950,8 +4570,6 @@ class GroupFlowProposalMixin:
                 (f" expert {j}", experts[j])
                 for j in range(flow_model._n_active_experts())
             ]
-            if getattr(flow_model, "_bg_on", lambda: False)():
-                parts.append((" (background)", flow_model._bg_expert))
         for tag, e in parts:
             s = getattr(e, "_last_importance_summary", None)
             if s is None:
