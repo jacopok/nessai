@@ -383,10 +383,18 @@ class Model(ABC):
         """Close the the multiprocessing pool.
 
         Also resets the pool configuration.
+
+        ``code`` is the signal the run is being stopped by, if any
+        (:meth:`nessai.flowsampler.FlowSampler.terminate_run`). The workers
+        are then terminated: closing the pool would wait for the work already
+        sent to it, whose results the exiting run discards -- a whole
+        population's likelihoods, which can take longer than the job's grace
+        before it is killed, and the checkpoint that follows is never
+        written. Without a signal (the end of sampling) the pool is closed.
         """
         if getattr(self, "pool", None) is not None:
             logger.info("Starting to close worker pool.")
-            if code == 2:
+            if code is not None:
                 self.pool.terminate()
             else:
                 self.pool.close()

@@ -1046,9 +1046,10 @@ def test_configure_pool_already_configured(model, caplog):
     assert "pool has already been configured" in str(caplog.text)
 
 
-@pytest.mark.parametrize("code", [10, 2])
+@pytest.mark.parametrize("code", [None, 2, 14, 15])
 def test_close_pool(model, code):
-    """Test closing the pool"""
+    """Test closing the pool: closed at the end of sampling, terminated when
+    the run is stopped by a signal (its pending work is discarded)"""
     pool = MagicMock()
     pool.close = MagicMock()
     pool.terminate = MagicMock()
@@ -1056,9 +1057,9 @@ def test_close_pool(model, code):
     model.pool = pool
     Model.close_pool(model, code=code)
     pool.join.assert_called_once()
-    if code == 2:
+    if code is not None:
         pool.terminate.assert_called_once()
-        pool.pool.assert_not_called()
+        pool.close.assert_not_called()
     else:
         pool.close.assert_called_once()
         pool.terminate.assert_not_called()
