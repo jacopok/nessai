@@ -156,7 +156,8 @@ def _proposal(wrapper, params=None, keep=True):
         training_data=None,
     )
     for name in ("_project_branch_weights", "_install_branch_weights",
-                 "_clear_branch_weights", "_update_branch_weights"):
+                 "_clear_branch_weights", "_update_branch_weights",
+                 "_restore_branch_weights"):
         setattr(p, name, partial(getattr(BaseFlowProposal, name), p))
     if params is not None:
         wrapper.set_branch_weights(params)
@@ -193,6 +194,35 @@ def test_projection_follows_the_active_elements(wrapper):
 def test_projection_none_when_the_group_changed(wrapper):
     p = _proposal(wrapper)
     assert p._project_branch_weights(np.ones(3) / 3) is None
+
+
+def test_resume_restores_consistent_weights(wrapper):
+    wrapper.weights.copy_(torch.tensor([0.25, 0.25, 0.25, 0.25]))
+    p = _proposal(wrapper)
+    p.branch_weights_params = np.array([0.7, 0.1, 0.1, 0.1])
+    p._restore_branch_weights()
+    assert np.allclose(wrapper.fitted_branch_weights, [0.7, 0.1, 0.1, 0.1])
+
+
+def test_resume_projects_weights_of_another_training(wrapper):
+    # the weights file is from a training after the checkpoint, which turned
+    # element 2 off: set_branch_weights alone would raise
+    wrapper.weights.copy_(torch.tensor([0.5, 0.5, 0.0, 0.0]))
+    p = _proposal(wrapper)
+    p.branch_weights_params = np.array([0.4, 0.2, 0.4, 0.0])
+    with pytest.raises(ValueError):
+        wrapper.set_branch_weights(p.branch_weights_params)
+    p._restore_branch_weights()
+    assert np.allclose(wrapper.fitted_branch_weights, [2 / 3, 1 / 3, 0.0, 0.0])
+    assert np.allclose(p.branch_weights_params, [2 / 3, 1 / 3, 0.0, 0.0])
+
+
+def test_resume_clears_weights_of_another_group(wrapper):
+    p = _proposal(wrapper)
+    p.branch_weights_params = np.ones(3) / 3
+    p._restore_branch_weights()
+    assert wrapper.fitted_branch_weights is None
+    assert p.branch_weights_params is None
 
 
 def test_rejected_fit_after_training_keeps_the_previous_weights(wrapper, fit_stub):

@@ -1604,11 +1604,42 @@ class BaseFlowProposal(RejectionProposal):
             model = getattr(getattr(self, "flow", None), "model", None)
             if hasattr(model, "set_latent_distortion"):
                 model.set_latent_distortion(*params)
+        self._restore_branch_weights()
+
+    def _restore_branch_weights(self):
+        """Reinstall the checkpoint's fitted element weights on the reloaded
+        flow. The weights file is written at every training and the resume
+        file only at checkpoints, so the two can be out of step: a run
+        stopped after a training that followed its last checkpoint (e.g.
+        killed while checkpointing at its walltime) reloads a flow whose
+        active elements are not the ones the weights were fitted on. The
+        weights are then projected on the elements active now
+        (:meth:`_project_branch_weights`), or cleared if the experts or the
+        group changed; the next training refits them either way."""
         params = getattr(self, "branch_weights_params", None)
-        if params is not None:
-            model = getattr(getattr(self, "flow", None), "model", None)
-            if hasattr(model, "set_branch_weights"):
-                model.set_branch_weights(params)
+        model = getattr(getattr(self, "flow", None), "model", None)
+        if params is None or not hasattr(model, "set_branch_weights"):
+            return
+        projected = self._project_branch_weights(params)
+        if projected is None:
+            logger.warning(
+                "The checkpoint's branch weights do not fit the reloaded "
+                "flow's experts or group: cleared until the next training"
+            )
+            model.set_branch_weights(None)
+            self.branch_weights_params = None
+            return
+        old = [np.asarray(w, dtype=float) for w in
+               (params if hasattr(model, "experts") else [params])]
+        new = projected if hasattr(model, "experts") else [projected]
+        if any(not np.array_equal(w_old > 0, w_new > 0)
+               for w_old, w_new in zip(old, new)):
+            logger.warning(
+                "The checkpoint's branch weights were fitted on other active "
+                "elements than the reloaded flow's (its weights file is from "
+                "a later training): projected on the active elements"
+            )
+        self._install_branch_weights(projected)
 
     def _own_weights_file(self, weights_file):
         """The weights file of this run: ``weights_file`` (an absolute path
