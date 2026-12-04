@@ -72,6 +72,16 @@ def clip_compression_stretches(terms, window):
 logger = logging.getLogger(__name__)
 
 
+def before_compression(sampler, name):
+    """Whether the sampler's compression ``-log X`` is still below its
+    setting ``name`` (``memory_from``, ``warm_start_from``); False when the
+    setting is None or absent (a sampler pickled before it existed)."""
+    threshold = getattr(sampler, name, None)
+    if threshold is None:
+        return False
+    return -sampler.state.log_vols[-1] < threshold
+
+
 class NestedSampler(BaseNestedSampler):
     """
     Nested Sampler class.
@@ -162,6 +172,15 @@ class NestedSampler(BaseNestedSampler):
     memory : int, False (False)
         Number of old live points to use in training. If False only the current
         live points are used.
+    memory_from : float, optional
+        The compression ``-log X`` from which ``memory`` is used: before it the
+        flow trains on the live points alone. None (default) uses the memory
+        from the start.
+    warm_start_from : float, optional
+        The compression ``-log X`` from which the flow is warm-started (kept
+        from the previous training): before it every training starts from a
+        fresh flow, as ``reset_flow=1``. None (default) leaves the resets to
+        ``reset_flow`` and the other reset settings.
     reset_weights : bool, int, (False)
         Boolean to toggle resetting the flow weights whenever re-training.
         If an integer is specified the flow is reset every nth time it is
@@ -241,6 +260,8 @@ class NestedSampler(BaseNestedSampler):
         train_on_empty=True,
         cooldown=200,
         memory=False,
+        memory_from=None,
+        warm_start_from=None,
         reset_weights=False,
         reset_permutations=False,
         reset_flow=False,
@@ -329,6 +350,10 @@ class NestedSampler(BaseNestedSampler):
         self.train_on_empty = train_on_empty
         self.cooldown = cooldown
         self.memory = memory
+        self.memory_from = None if memory_from is None else float(memory_from)
+        self.warm_start_from = (
+            None if warm_start_from is None else float(warm_start_from)
+        )
 
         self.configure_max_iteration(max_iteration)
         self.configure_flow_reset(
@@ -1075,6 +1100,15 @@ class NestedSampler(BaseNestedSampler):
         if not self.proposal.training_count:
             return
 
+        if before_compression(self, "warm_start_from"):
+            logger.info(
+                "Fresh flow: -log X %.2f below warm_start_from %.2f",
+                -self.state.log_vols[-1],
+                self.warm_start_from,
+            )
+            self.proposal.reset_model_weights(weights=True, permutations=True)
+            return
+
         if (
             self.reset_acceptance
             and self.mean_block_acceptance < self.acceptance_threshold
@@ -1128,9 +1162,19 @@ class NestedSampler(BaseNestedSampler):
             if hasattr(getattr(self, "_flow_proposal", None),
                        "current_live_points"):
                 self._flow_proposal.current_live_points = self.live_points
-            if self.memory and (len(self.nested_samples) >= self.memory):
+            if (
+                self.memory
+                and (len(self.nested_samples) >= self.memory)
+                and not before_compression(self, "memory_from")
+            ):
                 training_data = np.concatenate(
                     [training_data, self.nested_samples[-self.memory :].copy()]
+                )
+            elif self.memory and before_compression(self, "memory_from"):
+                logger.info(
+                    "No memory: -log X %.2f below memory_from %.2f",
+                    -self.state.log_vols[-1],
+                    self.memory_from,
                 )
 
             st = datetime.datetime.now()

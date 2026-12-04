@@ -325,3 +325,67 @@ def test_train_proposal_memory(sampler, wait):
     assert sampler.completed_training is True
     assert sampler.block_iteration == 0
     assert sampler.block_acceptance == 0
+
+
+@pytest.mark.parametrize(
+    "log_x, reset", [(-3.0, True), (-7.99, True), (-8.0, False), (-12.0, False)]
+)
+def test_check_flow_model_reset_warm_start_from(sampler, log_x, reset):
+    """Fresh flows before warm_start_from, the usual rules from it on"""
+    sampler.proposal = MagicMock()
+    sampler.proposal.training_count = 3
+    sampler.warm_start_from = 8.0
+    sampler.state = MagicMock(log_vols=[0.0, log_x])
+    sampler.reset_acceptance = False
+    sampler.reset_weights = 0
+    sampler.reset_permutations = 0
+
+    NestedSampler.check_flow_model_reset(sampler)
+
+    sampler.proposal.reset_model_weights.assert_called_once_with(
+        weights=reset, permutations=reset
+    )
+
+
+@pytest.mark.parametrize(
+    "log_x, used", [(-3.0, False), (-7.99, False), (-8.0, True), (-12.0, True)]
+)
+def test_train_proposal_memory_from(sampler, wait, log_x, used):
+    """The memory joins the training data only from memory_from on"""
+    sampler.proposal = MagicMock()
+    sampler.proposal.train = MagicMock(side_effect=wait)
+    sampler.check_flow_model_reset = MagicMock()
+    sampler.checkpoint = MagicMock()
+    sampler.iteration = 100
+    sampler.last_updated = 90
+    sampler.cooldown = 20
+    sampler.memory = 2
+    sampler.memory_from = 8.0
+    sampler.state = MagicMock(log_vols=[0.0, log_x])
+    sampler.training_time = datetime.timedelta()
+    sampler.history = dict(training_iterations=[])
+    sampler.nested_samples = np.arange(5)
+    sampler.live_points = np.arange(5, 10)
+    sampler.checkpoint_on_training = False
+    sampler.block_iteration = 10
+    sampler.block_acceptance = 0.5
+
+    NestedSampler.train_proposal(sampler, force=True)
+
+    expected = [5, 6, 7, 8, 9] + ([3, 4] if used else [])
+    np.testing.assert_array_equal(
+        sampler.proposal.train.call_args[0][0], np.array(expected)
+    )
+
+
+def test_before_compression_unset():
+    """A sampler without the settings (pickled before them) is never early"""
+    from types import SimpleNamespace
+
+    from nessai.samplers.nestedsampler import before_compression
+
+    old = SimpleNamespace(state=SimpleNamespace(log_vols=[0.0, -1.0]))
+    assert not before_compression(old, "warm_start_from")
+    assert not before_compression(old, "memory_from")
+    old.memory_from = None
+    assert not before_compression(old, "memory_from")
