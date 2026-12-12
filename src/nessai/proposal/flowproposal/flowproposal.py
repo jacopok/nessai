@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime
 import logging
-import math
 import warnings
 
 import numpy as np
@@ -26,21 +25,6 @@ from .truncation import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _clip_weights(weights: np.ndarray) -> np.ndarray:
-    """Clip the largest ``ceil(sqrt(N))`` weights to their mean."""
-    weights = weights.copy()
-    num_clip = math.ceil(math.sqrt(len(weights)))
-    if not num_clip:
-        return weights
-    if num_clip >= len(weights):
-        clip_idx = np.arange(len(weights))
-    else:
-        clip_idx = np.argpartition(-weights, num_clip - 1)[:num_clip]
-    weights[clip_idx] = weights[clip_idx].mean()
-    weights /= weights.mean()
-    return weights
 
 
 class FlowProposal(BaseFlowProposal):
@@ -113,8 +97,6 @@ class FlowProposal(BaseFlowProposal):
         The keyword arguments to use for the truncation methods when populating
         the pool. When using :code:`truncation_methods`, the keys of this
         dictionary should match the names of the truncation methods.
-    clip_population_weights : bool, optional
-        Clip the largest ``ceil(sqrt(N))`` rejection weights to their mean.
     sum_mirror_density : bool, optional
         With a reparameterisation that duplicates the points by boundary
         inversion, a draw on either side of the boundary is folded back to the
@@ -184,7 +166,6 @@ class FlowProposal(BaseFlowProposal):
         truncation_method=None,
         truncation_methods=None,
         truncation_kwargs=None,
-        clip_population_weights=False,
         sum_mirror_density=False,
         threshold_from_live_points=False,
         latent_distortion=None,
@@ -216,7 +197,6 @@ class FlowProposal(BaseFlowProposal):
             drawsize,
             latent_prior=latent_prior,
             latent_temperature=latent_temperature,
-            clip_population_weights=clip_population_weights,
         )
 
         self._truncation_scheme = TruncationScheme()
@@ -337,7 +317,6 @@ class FlowProposal(BaseFlowProposal):
         drawsize,
         latent_prior=None,
         latent_temperature=None,
-        clip_population_weights=False,
     ) -> None:
         """Configure settings related to population."""
         if drawsize is None:
@@ -360,16 +339,10 @@ class FlowProposal(BaseFlowProposal):
         self.drawsize = drawsize
         self.latent_prior = "flow"
         self.latent_temperature = latent_temperature
-        self.clip_population_weights = clip_population_weights
     def _get_population_log_weights(self, log_weights) -> np.ndarray:
         """Return log-weights used in the rejection step during population."""
         log_weights = np.asarray(log_weights, dtype=float)
-        log_weights = log_weights - np.nanmax(log_weights)
-        if not self.clip_population_weights:
-            return log_weights
-
-        weights = _clip_weights(np.exp(log_weights))
-        return np.log(weights) - np.log(np.nanmax(weights))
+        return log_weights - np.nanmax(log_weights)
 
     def configure_truncation(
         self,
@@ -605,12 +578,6 @@ class FlowProposal(BaseFlowProposal):
         self.latent_distortion_params = None
         self.latent_distortion_history = []
 
-    def _clip_excess_supported(self) -> bool:
-        """Whether a pool point's acceptance probability before the weight
-        cap is known: with the population weights as drawn (normalised by
-        their maximum), not re-capped by ``clip_population_weights``."""
-        return not self.clip_population_weights
-
     def _record_truncation_diagnostics(self, n_clipped, log_cap) -> None:
         """Per pool: the clipped share of the pool (clip mode) and the live
         points outside the log-proposal cut."""
@@ -708,7 +675,6 @@ class FlowProposal(BaseFlowProposal):
         pool_log_excess = np.full(
             0 if self.accumulate_weights else n_samples, -np.inf
         )
-        excess_known = self._clip_excess_supported()
 
         while n_accepted < n_samples:
             # a batch is never larger than the pool: ``drawsize`` caps it
@@ -841,7 +807,7 @@ class FlowProposal(BaseFlowProposal):
             logger.debug("Current acceptance %s", self.acceptance[-1])
 
         self.indices = self.rng.permutation(self.samples.size).tolist()
-        if excess_known and len(pool_log_excess) == self.samples.size:
+        if len(pool_log_excess) == self.samples.size:
             self.pool_log_excess = pool_log_excess
         else:
             self.pool_log_excess = None
