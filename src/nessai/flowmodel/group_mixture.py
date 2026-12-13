@@ -1827,45 +1827,9 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
             lp = lp - self._log_domain_mass
         return lp
 
-    @torch.no_grad()
-    def measure_domain_mass(self, n=200_000):
-        """Set ``log Z`` (the base mass inside the domain) from ``n`` fresh
-        base draws, e.g. after a heavy-sample kernel changed the base
-        density; returns it."""
-        if not self._truncate or (
-            self.in_fundamental_domain is None
-            and not self.uses_prime_space_action
-        ):
-            return float(self._log_domain_mass)
-        kept = drawn = failed = 0
-        chunk = 20_000
-        while drawn < n:
-            m = min(chunk, n - drawn)
-            try:
-                u = self._base_flow_sample(m)
-            except AssertionError:
-                # a spline inverse's float round-off on a rare extreme
-                # latent: redraw the chunk (a few in a run at most)
-                failed += 1
-                if failed > 10:
-                    raise
-                continue
-            modes = Categorical(probs=self.proposal_weights).sample((m,))
-            t = self._fold_symmetry(
-                self._fold_reflect(self._destandardise(u, modes))
-            )
-            canon, _ = self._base_to_canon(t)
-            kept += int(self._in_domain(canon).sum())
-            drawn += m
-        self._log_domain_mass.fill_(math.log(max(kept / n, 1.0 / (n + 1.0))))
-        self._domain_mass_seen = True
-        return float(self._log_domain_mass)
-
     def _update_domain_mass(self, n_kept, n_drawn):
-        """EMA-update ``log Z`` from a rejection-loop acceptance rate (not
-        once frozen: an i-nessai level's density must not change after its
-        samples are scored)."""
-        if n_drawn == 0 or getattr(self, "_domain_mass_frozen", False):
+        """EMA-update ``log Z`` from a rejection-loop acceptance rate."""
+        if n_drawn == 0:
             return
         z = max(n_kept / n_drawn, 1.0 / (n_drawn + 1.0))
         log_z = math.log(z)
@@ -1913,38 +1877,20 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
             return z
         return self._latent_mu + torch.exp(self._latent_log_sigma) * z
 
-    #: a :class:`~nessai.flowmodel.heavy_kernel.HeavyKernel` blended into
-    #: the base density, ``(1 - f) q0 + f K`` in the standardised frame
-    #: (set by i-nessai levels; None: the base flow alone)
-    heavy_kernel = None
-
     def _base_flow_sample(self, n, context=None):
-        """``base_flow.sample`` with the latent distortion applied (and the
-        heavy-sample kernel's share of the draws)."""
+        """``base_flow.sample`` with the latent distortion applied."""
         if self._latent_mu is None:
-            u = self.base_flow.sample(n, context=context)
-        else:
-            z = torch.as_tensor(
-                np.asarray(self.base_flow.sample_latent_distribution(n)),
-                dtype=self._latent_mu.dtype,
-                device=self._latent_mu.device,
-            )
-            u, _ = self.base_flow.inverse(
-                self._distort_latent(z), context=context
-            )
-        if self.heavy_kernel is not None:
-            u = self.heavy_kernel.replace_rows(u)
+            return self.base_flow.sample(n, context=context)
+        z = torch.as_tensor(
+            np.asarray(self.base_flow.sample_latent_distribution(n)),
+            dtype=self._latent_mu.dtype,
+            device=self._latent_mu.device,
+        )
+        u, _ = self.base_flow.inverse(self._distort_latent(z), context=context)
         return u
 
     def _base_flow_log_prob(self, u, context=None):
-        """``base_flow.log_prob`` with the latent distortion applied (and
-        the heavy-sample kernel blended in)."""
-        lp = self._undistorted_or_distorted_log_prob(u, context=context)
-        if self.heavy_kernel is not None:
-            lp = self.heavy_kernel.mix_log_prob(u, lp)
-        return lp
-
-    def _undistorted_or_distorted_log_prob(self, u, context=None):
+        """``base_flow.log_prob`` with the latent distortion applied."""
         if self._latent_mu is None:
             return self.base_flow.log_prob(u, context=context)
         if context is not None:
@@ -2202,10 +2148,6 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         )
 
         u, _ = self.base_flow.inverse(self._distort_latent(z), context=context)
-        if self.heavy_kernel is not None:
-            # the kernel's share of the draws (their latent is unused: the
-            # returned log_j gives log q(x) whatever z was)
-            u = self.heavy_kernel.replace_rows(u)
         t = self._fold_symmetry(
             self._fold_reflect(self._destandardise(u, modes))
         )
@@ -3299,9 +3241,7 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
         # each expert's own draws: its density there and their group element
         # are known from its inverse, so only the other experts search the
         # group for them
-        reuse = context is None and getattr(
-            self, "reuse_generator_density", True
-        )
+        reuse = context is None
         own = [None] * act
         if fg.numel():
             assign = self._draw_assignments(fg.numel(), z.device)
@@ -3320,17 +3260,15 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
                             sub, lp_own, expert._element_cache["element"]
                         )
         # non-literal log_j: base_distribution_log_prob(z) - log_j == log q(x)
-        # (as :meth:`log_prob`, keeping the per-expert densities and the
-        # group element of every draw for :meth:`level_cache_lookup`)
-        lps, elements, claimed = [], [], []
+        # (as :meth:`log_prob`, keeping the group element of every draw for
+        # :meth:`element_lookup`)
+        lps, elements = [], []
         for j in range(act):
             expert = self.experts[j]
             if own[j] is None:
                 lps.append(expert.log_prob(x, context=context))
                 if context is None:
-                    a = expert._assign_branch(x)
-                    elements.append(a[0])
-                    claimed.append(a[2])
+                    elements.append(expert._assign_branch(x)[0])
                 continue
             sub, lp_own, el_own = own[j]
             others = torch.ones(n, dtype=torch.bool, device=z.device)
@@ -3339,26 +3277,17 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
             lp[sub] = lp_own
             el = torch.zeros(n, dtype=torch.long, device=z.device)
             el[sub] = el_own
-            cl = torch.zeros(n, dtype=torch.bool, device=z.device)
-            cl[sub] = torch.isfinite(lp_own)
             if bool(others.any()):
                 xo = x[others]
                 lp[others] = expert.log_prob(xo)
-                a = expert._assign_branch(xo)
-                el[others] = a[0]
-                cl[others] = a[2]
+                el[others] = expert._assign_branch(xo)[0]
             lps.append(lp)
             elements.append(el)
-            claimed.append(cl)
         lw = torch.log(self.proposal_weights[:act].clamp_min(1e-38))
         log_q = torch.logsumexp(torch.stack(lps) + lw[:, None], dim=0)
         if context is None:
             self._level_cache = dict(
-                z=z.detach().cpu().numpy(),
-                x=x,
-                lps=torch.stack(lps),
-                element=elements,
-                claimed=claimed,
+                z=z.detach().cpu().numpy(), element=elements
             )
         for e in self.experts[:act]:
             e._branch_memo = None
@@ -3374,34 +3303,24 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
         z, _ = self.forward(x, context=context)
         return z, self.log_prob(x, context=context)
 
-    def level_cache_lookup(self, z):
-        """The rows of the last :meth:`inverse` call that generated the
-        latent points ``z`` (``[n, d]``), as ``(x, lps, element, claimed)``,
-        or ``None`` unless every row of ``z`` is found (for
-        :meth:`element_lookup`); the latent rows identify the draws through
-        the filters between the two."""
+    def element_lookup(self, z):
+        """Each active expert's group element of the draws that the last
+        :meth:`inverse` call generated from the latent rows ``z``, or
+        ``None`` unless every row is found (the latent rows identify the
+        draws through the filters between the two calls)."""
+        if self._active() == 1:
+            return self.experts[0].element_lookup(z)
         cache = getattr(self, "_level_cache", None)
         if cache is None or z is None:
             return None
         rows = _cached_rows(cache["z"], z)
         if rows is None:
             return None
-        rows = torch.as_tensor(rows, dtype=torch.long, device=cache["x"].device)
-        return (
-            cache["x"][rows],
-            cache["lps"][:, rows],
-            [e[rows] for e in cache["element"]],
-            [c[rows] for c in cache["claimed"]],
+        elements = cache["element"]
+        rows = torch.as_tensor(
+            rows, dtype=torch.long, device=elements[0].device
         )
-
-    def element_lookup(self, z):
-        """Each active expert's group element of the draws that the last
-        :meth:`inverse` call generated from the latent rows ``z``, or
-        ``None`` unless every row is found."""
-        if self._active() == 1:
-            return self.experts[0].element_lookup(z)
-        cached = self.level_cache_lookup(z)
-        return None if cached is None else cached[2]
+        return [e[rows] for e in elements]
 
     def log_prob_at_element(self, x, element, context=None):
         """:meth:`log_prob` given each active expert's group element of every
@@ -4297,22 +4216,8 @@ class GroupFlowProposalMixin:
         has_unique = hasattr(model, "n_unique_rows")
         if has_unique:
             model.n_unique_rows = len(x)
-        # importance weights of the training points, if any (set by
-        # nessai.proposal.importance_levels), over the mirror copies too
-        sample_weights = getattr(self, "training_sample_weights", None)
-        if sample_weights is not None:
-            sample_weights = np.asarray(sample_weights, dtype=float)
-            if len(x_prime) % len(sample_weights):
-                raise RuntimeError(
-                    f"{len(sample_weights)} sample weights for "
-                    f"{len(x_prime)} training rows"
-                )
-            sample_weights = np.tile(
-                sample_weights, len(x_prime) // len(sample_weights)
-            )
         try:
-            model.update_mixture_weights(x_prime,
-                                         sample_weights=sample_weights)
+            model.update_mixture_weights(x_prime)
             model.update_base_standardisation(x_prime)
         finally:
             if has_unique:
