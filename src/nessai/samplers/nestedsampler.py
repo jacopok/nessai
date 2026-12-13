@@ -1606,6 +1606,7 @@ class NestedSampler(BaseNestedSampler):
 
         while not self.stopping_criterion.is_met(self.condition):
             self.check_state()
+
             self.consume_sample()
 
             self.update_state()
@@ -1678,12 +1679,7 @@ class NestedSampler(BaseNestedSampler):
 
     @classmethod
     def resume_from_pickled_sampler(
-        cls,
-        sampler,
-        model,
-        flow_config=None,
-        weights_path=None,
-        **kwargs,
+        cls, sampler, model, flow_config=None, weights_path=None, **kwargs
     ):
         """Resume from a pickled sampler.
 

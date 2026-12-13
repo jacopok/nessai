@@ -1490,9 +1490,8 @@ class BaseFlowProposal(RejectionProposal):
             self.populating = True
             if self.update_poolsize:
                 self.update_poolsize_scale(self.ns_acceptance)
-            n_samples = self.poolsize
             while not self.populated:
-                self.populate(worst_point, n_samples=n_samples)
+                self.populate(worst_point, n_samples=self.poolsize)
             self.populating = False
         # new sample is drawn randomly from proposed points
         # popping from right end is faster
