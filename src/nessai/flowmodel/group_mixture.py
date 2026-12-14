@@ -646,13 +646,8 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         # Standardisation of the canonical coordinates seen by the base flow,
         # refreshed by ``update_base_standardisation``. Every group element is
         # a symmetric copy of the same underlying mode, so a single mean/std
-        # shared across all of them (rather than tracked per branch) rescales
-        # every mode's surviving region to a common size for a single ``q0``
-        # shape to fit -- this is exactly what the old per-branch scheme
-        # converged to once its cross-branch caps were tightened to force
-        # every branch to the shared average (see git history), so it is
-        # implemented directly rather than as a special case of a per-branch
-        # mechanism.
+        # shared across all of them rescales every mode's region to a common
+        # size for a single ``q0`` shape to fit.
         self.register_buffer("_canon_mean", torch.zeros(num_features))
         self.register_buffer("_canon_std", torch.ones(num_features))
         self.register_buffer("_canon_seen", torch.zeros((), dtype=torch.bool))
@@ -665,12 +660,8 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         self._min_std_count = 16
         self._canon_ema = 0.3
         self._weight_empty_patience = 3
-        # Pure numerical safety floor for the raw measured std, applied
-        # before anything else (a literal std of 0 -- e.g. a round with a run
-        # of identical points -- would otherwise divide by zero downstream).
-        # Should stay many orders of magnitude below any real posterior width
-        # and essentially never bind; if it does, something upstream (e.g. a
-        # degenerate/duplicated batch) is wrong.
+        # Numerical floor on the measured std (a round of identical points
+        # would otherwise divide by zero); far below any real posterior width.
         self._min_canon_std = min_canon_std
         # Fraction of the last batch whose generative draw leaked out of the
         # canonical fundamental domain and so fell back from the single-branch
@@ -715,18 +706,11 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
 
         Called by :meth:`~nessai.flowmodel.base.FlowModel.reset_model` after
         a complete reset (``weights=True, permutations=True``) reconstructs a
-        fresh wrapper via ``get_model``. ``--reset-flow`` exists to escape a
-        poorly-fit canonical-space ``base_flow``; the mixture weights,
-        the canonical standardisation (``_canon_mean``/``_canon_std``) and
-        empty-round patience counters take many rounds to accumulate and are
-        unrelated to the base flow's own parameters, so a reset should leave
-        them untouched. Without this, the
-        freshly reset model re-derives all of that bookkeeping from a single
-        round's live points with no smoothing or per-branch history to fall
-        back on, which can mistake an ordinary transient branch-occupancy dip
-        for the truth and permanently starve that branch (confirmed live: a
-        reset coinciding with a lean round for one factor value collapsed its
-        weight from ~1/32 to ~0.003 within one round and never recovered).
+        fresh wrapper via ``get_model``. A reset is for the base flow: the
+        mixture weights, the canonical standardisation and the empty-round
+        counters are accumulated over many rounds, and re-deriving them from
+        a single round's live points can mistake a transient dip in an
+        element's occupancy for an empty element and starve it.
         """
         if not isinstance(old, DiscreteGroupMixtureFlowWrapper):
             return
@@ -816,10 +800,9 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
     )
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
-        # Forward compatibility: a checkpoint written before the factorised
-        # weight estimator predates ``_mode_factor_index`` /
-        # ``_factor_empty_rounds``. Fill any missing buffer with its current
-        # (config-derived) default so ``strict=True`` resume still works.
+        # Older checkpoints: drop the obsolete buffers and fill any missing
+        # one with its current (config-derived) default, so ``strict=True``
+        # loading still works.
         sd = {
             k: v
             for k, v in state_dict.items()
@@ -828,8 +811,8 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         current = super().state_dict()
         for name in ("_canon_mean", "_canon_std", "_canon_seen"):
             if name in sd and sd[name].shape != current[name].shape:
-                # Pre-simplification checkpoint: shape was [group_size, ...]
-                # per branch. No longer compatible; re-bootstrap instead.
+                # per-branch shape [group_size, ...] of an old checkpoint:
+                # re-bootstrapped instead
                 del sd[name]
         for name, val in current.items():
             # the shear's powers: the checkpoint's, or none (its coefficients
@@ -2697,10 +2680,10 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
         super().__init__()
         self.experts = torch.nn.ModuleList(experts)
         # An expert holding at most this share of the live points is never
-        # reset (``--reset-flow``, a weights-only reset, a reset chosen by
-        # the retrain decision): a flow refitted from scratch on a few
-        # hundred points comes out far broader than one warm-started from
-        # its own previous fit.  ``None`` resets every expert.
+        # reset (``--reset-flow`` or a weights-only reset): a flow refitted
+        # from scratch on a few hundred points comes out far broader than
+        # one warm-started from its own previous fit.  ``None`` resets every
+        # expert.
         self.warm_max_share = (
             None if warm_max_share is None else float(warm_max_share)
         )
@@ -3203,15 +3186,11 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
             return self.experts[0].inverse(z, context=context)
         n = z.shape[0]
         x = z.new_zeros(n, self.num_features)
-        # Each expert is a domain-truncated flow: ~20-30 % of its base N(0, I)
-        # mass maps to a canonical representative *outside* the fundamental
-        # domain, and ``DiscreteGroupMixtureFlowWrapper.inverse`` flags those
-        # draws with a non-finite ``log_j`` so ``backward_pass`` discards them
-        # (exactly what its rejection-based ``sample_and_log_prob`` does).
-        # Recomputing ``log_q`` below from :meth:`log_prob` alone would
-        # resurrect them with a small *finite* raw density -> a fat
-        # importance-weight tail that collapses ``populate()``.  Carry the
-        # per-expert domain rejection through.
+        # Each expert is a domain-truncated flow: its draws whose canonical
+        # representative falls outside the fundamental domain get a
+        # non-finite ``log_j`` from ``DiscreteGroupMixtureFlowWrapper.inverse``
+        # so ``backward_pass`` discards them. The mixture ``log_q`` below
+        # would give them a finite density: carry the rejection through.
         gen_out_of_domain = torch.zeros(n, dtype=torch.bool, device=z.device)
         fg = torch.arange(n, device=z.device)
         # each expert's own draws: its density there and their group element
@@ -3479,23 +3458,10 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
                 self._pending_split_train.fill_(True)
             if k <= 1:
                 self._pending_split_train.fill_(False)
-                # Collapsing k_cur >= 2 experts back down to the single
-                # ``experts[0]`` slot: symmetric to the grow branch above,
-                # but for shrinking.  Without this, ``experts[0]`` keeps
-                # *its own* stale weights/canonical standardisation from
-                # whatever (possibly tiny, specialised) cluster it last
-                # owned -- if the surviving population was actually
-                # dominated by a different expert (e.g. expert 0 was the
-                # minority cluster that just died out), every downstream
-                # call (``log_prob``/``forward``/``sample_and_log_prob``,
-                # which all route unconditionally to ``experts[0]`` once
-                # ``act() == 1``) silently uses that poorly-fit flow for
-                # the *entire* now-unimodal population -- an acceptance
-                # cliff and bad reconstruction with no error or log line,
-                # since the collapse itself looks unremarkable.  Re-seed
-                # slot 0 from whichever expert actually carried the most
-                # weight before collapsing, so training resumes from a
-                # sane initialisation instead of a poor one.
+                # Collapsing to a single expert: everything then runs on
+                # ``experts[0]``, so re-seed it from the expert that carried
+                # the most weight (expert 0 may have held the cluster that
+                # just died out).
                 if k_cur >= 2 and bool(self._clustering_seen):
                     dominant = int(
                         torch.argmax(self.cluster_weights[:k_cur]).item()
@@ -3781,10 +3747,8 @@ class ClusteredGroupMixtureFlowWrapper(BaseFlow):
         return gm.predict(ts), gm.means_
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
-        # Forward compatibility: a checkpoint written by an older build can
-        # predate buffers added since (``_pending_split_train``, the
-        # k-evolution buffers).  Fill any missing buffer with its current
-        # default so ``strict=True`` resume still works.
+        # Older checkpoints: fill any missing buffer with its current
+        # default, so ``strict=True`` loading still works.
         sd = dict(state_dict)
         for name, val in super().state_dict().items():
             sd.setdefault(name, val)
@@ -3957,7 +3921,7 @@ class ClusteredGroupMixtureFlowModel(GroupMixtureFlowModel):
             self.model, self._optimiser = full_model, full_opt
         # ``loss`` holds one history per expert, so its length is not the
         # number of epochs: report the epochs over the whole training set
-        # that cost the same (the retrain decision's training units)
+        # that cost the same
         history["epochs"] = sample_epochs / max(samples.shape[0], 1)
 
         self.model.train()
@@ -4198,25 +4162,15 @@ class GroupFlowProposalMixin:
         called on (see ``DiscreteGroupMixtureFlowWrapper._base_log_prob``:
         ``t, log_j = self._to_base(canon); u = self._standardise(t)``) and
         logs its per-coordinate mean/std/min/max, plus the pre-standardisation
-        ``t`` and the shared ``_canon_mean``/``_canon_std``. Added to directly
-        inspect whether the actual training input (not just the live-point
-        branch counts) is stable, correctly normalised, and varies smoothly
-        across a --reset-flow trigger, on the real run rather than a toy
-        reproduction.
+        ``t`` and the shared ``_canon_mean``/``_canon_std``.
         """
-        import os as _os
-
-        if _os.environ.get("NESSAI_DUMP_BASEFLOW_INPUT") != "1":
+        if os.environ.get("NESSAI_DUMP_BASEFLOW_INPUT") != "1":
             return
         model = getattr(self.flow, "model", None)
         if model is None or not hasattr(model, "_assign_branch"):
             return
-        # _assign_branch/_to_base are delegated to experts[0] by
-        # ClusteredGroupMixtureFlowWrapper (fine while k==1, the only
-        # regime seen so far), but _standardise/_canon_mean/_canon_std live
-        # on the per-expert DiscreteGroupMixtureFlowWrapper itself, not the
-        # top-level clustered wrapper -- route to the same expert
-        # _assign_branch/_to_base actually used.
+        # the clustered wrapper delegates _assign_branch/_to_base to
+        # experts[0]; the standardisation lives on the expert
         experts = getattr(model, "experts", None)
         standardise_model = experts[0] if experts else model
         try:
@@ -4260,27 +4214,12 @@ class GroupFlowProposalMixin:
     def _post_train_diagnostics(self, n_samples=4000):
         """Flow self-consistency check, run right after every training round.
 
-        Draws ``n_samples`` fresh points from the just-(re)trained flow and
-        re-runs the same purely-geometric :meth:`_assign_branch` used for
-        ``update_mixture_weights`` on them. This is independent of the live
-        points entirely -- it tests whether the flow *itself* is healthy
-        right when training finished, rather than inferring flow health
-        indirectly from how the live-point population evolves over the
-        following (possibly many) iterations. Two distinct failure modes are
-        distinguishable this way:
-
-        * a **misshapen density**: the flow's own samples are already
-          skewed/collapsed onto a subset of branches (or a large fraction
-          fail the domain round-trip -- see ``frac_unclaimed`` below), right
-          out of training, before any live-point churn could be responsible.
-        * a **healthy flow, corrupted population**: the flow's own samples
-          look fine (balanced across branches, low leakage), which would
-          instead point at something in the birth/death acceptance loop
-          (using this same, apparently fine, flow) as the culprit.
-
-        Logged unconditionally (every round, not just after a
-        ``--reset-flow`` trigger) so there is a baseline to compare a
-        reset round against.
+        Draws ``n_samples`` points from the just-trained flow and runs the
+        geometric :meth:`_assign_branch` on them: the share of non-finite
+        densities, of draws no element claims and the entropy of the branch
+        counts tell a misshapen flow apart from a problem in the live
+        points. Logged (at DEBUG) after every training, then
+        :meth:`_log_retrain_summary`.
         """
         model = getattr(self.flow, "model", None)
         if model is None or not hasattr(model, "update_mixture_weights"):

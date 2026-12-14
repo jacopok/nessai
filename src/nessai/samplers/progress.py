@@ -26,13 +26,10 @@ Where the run stops
     D is the local dimension 2 Delta / (-dlnL/dlnX), from a linear fit of
     ln Delta against x over the last ``FIT_SPAN`` of -logX of the threshold
     (exact for a Gaussian), capped at the number of sampled parameters:
-    early on it is well above it, while a few parameters (chirp mass, time,
-    sky and its modes) are being localised, and would put the end ~2x too
-    far; over the posterior it settles below it, and drifts up towards the
-    end (on 43 finished runs, BNS and BBH with 11-17 parameters, the -logX
-    that remained was 0.95x the formula's from -logX 10-24 and 1.12-1.16x
-    from 24 on; median 1.07x, 16-84% 0.91-1.22x).  No empirical correction
-    is applied: the estimate is the Gaussian peak's.
+    early on, while a few parameters are being localised, the fit is well
+    above it and would put the end far too late.  No empirical correction
+    is applied: the estimate is the Gaussian peak's, typically within
+    10-20% of the -logX that remains.
 
 How long it takes
     ETA = time/eval x eval/it x iterations left, as logged.  The first two
@@ -145,7 +142,8 @@ def estimate_progress(sampler):
     -logX still to go, see :func:`remaining_log_volume`; NaN if it cannot
     be estimated, and also if the stopping criterion is not dlogZ),
     ``iterations`` (left), ``evaluations_per_iteration``,
-    ``seconds_per_evaluation`` and ``seconds`` (the sampling time left).  Quantities that cannot be measured yet are NaN.
+    ``seconds_per_evaluation`` and ``seconds`` (the sampling time left).
+    Quantities that cannot be measured yet are NaN.
     """
     dlogz_stop = isinstance(sampler.stopping_criterion, DifferenceLogEvidence)
     out = {

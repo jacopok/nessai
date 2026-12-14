@@ -24,14 +24,9 @@ Checks before a fit is used (otherwise the identity is kept):
   excludes may exceed the identity's (threshold from the first half too) by
   at most ``max_excess_factor * quantile``: the paired difference, since
   the excluded fraction of either alone is a count of a few points, too
-  noisy to gate on (on the v7x_v4 live sets the identity's alone exceeds
-  2 quantiles in some splits);
+  noisy to gate on;
 * the decomposition must reproduce the flow's own distorted density on a
   subset of the live points (``exactness_tolerance``).
-
-Replays on the ``replicate_Delta_v7x_v4`` checkpoints (xG_inference
-``population_acceptance/``): 1.9-3.5x more new points per flow draw than the
-undistorted flow at equal likelihood calls.
 """
 
 from __future__ import annotations
@@ -62,12 +57,8 @@ DEFAULT_KWARGS = dict(
     n_exactness=500,
     seed=1234,
 )
-# tail / regularisation per mode. Expert: from a tuning study over the live
-# sets of the nine replicate_Delta_v7x_v4 checkpoints, scored by the
-# held-out, gated threshold gain weighted by each run's population time
-# (xG_inference population_acceptance/tune_distortion.py: 0.71 -> 0.60 of
-# the undistorted population time on fresh splits; the optimal tail is
-# 0.1-0.2, a fit to the lowest 2% overfits); the others from the replays.
+# tail / regularisation per mode, tuned on replays of production live sets
+# (for "expert" a tail of 0.1-0.2 is best; fitting the lowest 2% overfits)
 MODE_DEFAULTS = {
     "temperature": dict(tail=0.01, reg=1e-3),
     "shared": dict(tail=0.05, reg=0.03),

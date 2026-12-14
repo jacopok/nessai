@@ -148,10 +148,8 @@ class FlowModel:
     def get_model(self, config):
         """Build the underlying normalising-flow model from a config dict.
 
-        Subclasses that build specialised/wrapped models (e.g. mixture or
-        clustered flows) should override this method rather than
-        ``initialise`` or ``reset_model``, so that both correctly
-        (re)construct the specialised model.
+        Subclasses that build wrapped models (e.g. the group-mixture flows)
+        override this, which both ``initialise`` and ``reset_model`` call.
         """
         return configure_model(config)
 
@@ -851,12 +849,8 @@ class FlowModel:
             self.model = self.get_model(self.flow_config)
             carry_over = getattr(self.model, "_carry_over_group_state", None)
             if carry_over is not None:
-                # e.g. DiscreteGroupMixtureFlowWrapper /
-                # ClusteredGroupMixtureFlowWrapper: `--reset-flow` is meant
-                # to escape a poorly-fit canonical-space base flow, not to
-                # discard branch weights / per-branch standardisation
-                # bookkeeping accumulated over many rounds, so copy that
-                # state across into the freshly (re)constructed model.
+                # the group-mixture wrappers keep the mixture weights and
+                # standardisation accumulated over many rounds
                 carry_over(old_model)
         else:
             # e.g. ClusteredGroupMixtureFlowWrapper: experts that are only

@@ -21,23 +21,14 @@ logger = logging.getLogger(__name__)
 class BoundedShiftAffineCouplingTransform(transforms.AffineCouplingTransform):
     """Affine coupling transform with a bounded translation term.
 
-    ``glasflow``'s ``AffineCouplingTransform`` already bounds the per-layer
-    scale (``DEFAULT_SCALE_ACTIVATION`` caps it at ``~1.001``), but the shift
-    is the network's raw, unconstrained output. Trained on in-distribution
-    data, the coupling networks are unconstrained far in the tails of the
-    base distribution and can extrapolate to an arbitrarily large shift for a
-    rare, extreme latent draw. The forward and inverse transforms then differ
-    by adding and subtracting that huge shift, and in float32 that
-    catastrophically cancels: ``x = u * scale + shift`` and
-    ``u' = (x - shift) / scale`` no longer agree to within the ``O(1)``
-    precision the flow needs, so ``sample_and_log_prob`` and ``log_prob``
-    disagree by many orders of magnitude for those rare draws.
-
-    Bounding the shift with ``tanh`` keeps every layer's translation (and
-    hence the composed transform) within a known range, so this
-    inputs-far-outside-training-support case no longer loses precision. The
-    log-determinant is unaffected -- it only depends on ``scale`` -- so the
-    bound does not need to be threaded into the Jacobian.
+    ``glasflow``'s ``AffineCouplingTransform`` bounds the per-layer scale
+    but not the shift, which the coupling networks can extrapolate to an
+    arbitrarily large value for an extreme latent draw far from the
+    training data. Adding and subtracting that shift in float32 cancels
+    catastrophically, so ``sample_and_log_prob`` and ``log_prob`` then
+    disagree. The shift is bounded with ``shift_bound * tanh(shift /
+    shift_bound)``; the log-determinant depends only on the scale and is
+    unchanged.
     """
 
     def __init__(self, *args, shift_bound, **kwargs):
@@ -105,15 +96,9 @@ class RealNVP(NFlow):
     shift_bound : float, optional
         If specified, bound each affine coupling layer's translation term to
         ``(-shift_bound, shift_bound)`` with a ``tanh`` squash (see
-        :class:`BoundedShiftAffineCouplingTransform`). Off (unbounded shift,
-        matching plain ``glasflow``) by default. Set this when the flow will
-        be evaluated on latent draws far outside the training data's support
-        (e.g. a discrete group-mixture wrapper that samples every branch's
-        base flow on the same base distribution) and precision loss in
-        ``sample_and_log_prob`` vs. ``log_prob`` for those rare draws matters;
-        it has no effect on the log-Jacobian and does not otherwise change
-        the flow's density away from the tails it targets. Ignored when
-        ``use_volume_preserving`` is set (no shift-only transform is used).
+        :class:`BoundedShiftAffineCouplingTransform`), for flows evaluated on
+        latent draws far outside the training data. Off (unbounded, as plain
+        ``glasflow``) by default; ignored with ``use_volume_preserving``.
     kwargs :
         Keyword arguments are passed to the coupling class.
     """

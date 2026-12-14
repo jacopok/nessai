@@ -386,11 +386,10 @@ class Model(ABC):
 
         ``code`` is the signal the run is being stopped by, if any
         (:meth:`nessai.flowsampler.FlowSampler.terminate_run`). The workers
-        are then terminated: closing the pool would wait for the work already
-        sent to it, whose results the exiting run discards -- a whole
-        population's likelihoods, which can take longer than the job's grace
-        before it is killed, and the checkpoint that follows is never
-        written. Without a signal (the end of sampling) the pool is closed.
+        are then terminated rather than closed: closing waits for the work
+        already sent to them (whose results the exiting run discards), which
+        can outlast the job's grace period before it is killed. Without a
+        signal (the end of sampling) the pool is closed.
         """
         if getattr(self, "pool", None) is not None:
             logger.info("Starting to close worker pool.")

@@ -30,9 +30,9 @@ for the distortion:
   weights on a subset of the live points (``exactness_tolerance``): it is
   exact only where one element claims each point. It checks the fit's own
   objective, not the sampling (the pool is drawn and scored with the flow's
-  density): 1e-2 nats, as the ET triangle's group action decomposes to
-  1-3e-3 (stages HF, where 1e-3 rejected most fits while the live points
-  left the sky images).
+  density), so its tolerance is looser than the distortion's: 1e-2 nats,
+  above the 1-3e-3 to which a group action such as the ET triangle's
+  decomposes.
 """
 
 from __future__ import annotations

@@ -1228,15 +1228,10 @@ class BaseFlowProposal(RejectionProposal):
             )
 
     def _post_train_diagnostics(self):
-        """Hook called immediately after :meth:`FlowModel.train` completes.
-
-        No-op by default; subclasses/mixins (e.g.
-        :class:`~nessai.flowmodel.group_mixture.GroupFlowProposalMixin`) can
-        override this to log flow-health checks that depend on the just
-        finished training round (e.g. a self-consistency check that samples
-        the flow and re-runs geometric assignment on its own output) right
-        when it's most informative -- before the next round's live-point
-        churn could otherwise be mistaken for the training round's effect.
+        """Hook called right after :meth:`FlowModel.train`, e.g. for checks
+        of the just-trained flow
+        (:class:`~nessai.flowmodel.group_mixture.GroupFlowProposalMixin`).
+        No-op by default.
         """
 
     def reset_model_weights(self, **kwargs):
@@ -1602,11 +1597,9 @@ class BaseFlowProposal(RejectionProposal):
     def _restore_branch_weights(self):
         """Reinstall the checkpoint's fitted element weights on the reloaded
         flow. The weights file is written at every training and the resume
-        file only at checkpoints, so the two can be out of step: a run
-        stopped after a training that followed its last checkpoint (e.g.
-        killed while checkpointing at its walltime) reloads a flow whose
-        active elements are not the ones the weights were fitted on. The
-        weights are then projected on the elements active now
+        file only at checkpoints, so the reloaded flow's active elements can
+        differ from those the weights were fitted on: the weights are then
+        projected on the elements active now
         (:meth:`_project_branch_weights`), or cleared if the experts or the
         group changed; the next training refits them either way."""
         params = getattr(self, "branch_weights_params", None)
