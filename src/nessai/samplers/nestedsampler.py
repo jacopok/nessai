@@ -8,7 +8,7 @@ import logging
 import math
 import os
 from collections import deque
-from copy import copy, deepcopy
+from copy import copy
 from typing import Union
 
 import matplotlib.pyplot as plt
@@ -1708,5 +1708,4 @@ class NestedSampler(BaseNestedSampler):
         if flow_config is None:
             flow_config = {}
         obj._flow_proposal.resume(model, flow_config, weights_path)
-        obj._resume_flow_config = deepcopy(flow_config)
         return obj

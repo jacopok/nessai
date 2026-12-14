@@ -958,10 +958,6 @@ class DiscreteGroupMixtureFlowWrapper(BaseFlow):
         phys, _, _ = self._bridge.to_physical(z)
         return phys
 
-    def _to_prime(self, x):
-        prime, _ = self._bridge.to_prime(x)
-        return prime
-
     def _to_base(self, canon):
         """Canonical prime coords -> base-flow coords ``t`` and ``log|dt/dcanon|``."""
         if self._canonical_transform is None:
@@ -2284,26 +2280,6 @@ class GroupMixtureFlowModel(FlowModel):
     curvature_shear_powers = None
     #: See :class:`DiscreteGroupMixtureFlowWrapper` ``mode_shift``.
     mode_shift = None
-
-    def initialise(self):
-        """Initialise the model and optimiser via :meth:`get_model`."""
-        self.update_mask()
-        self.model = self.get_model(self.flow_config)
-        logger.debug("Flow model:")
-        logger.debug(self.model)
-        self.device = torch.device(
-            self.training_config.get("device_tag", "cpu")
-        )
-        self.model.device = self.device
-        logger.debug(f"Training device: {self.device}")
-        self.inference_device = torch.device(
-            self.flow_config.get("inference_device_tag", self.device)
-            or self.device
-        )
-        logger.debug(f"Inference device: {self.inference_device}")
-
-        self._optimiser = self.get_optimiser()
-        self.initialised = True
 
     def get_model(self, config):
         """Build the base flow and wrap it for the group mixture."""
@@ -4133,16 +4109,6 @@ class GroupFlowProposalMixin:
     The bridge is refreshed whenever the reparameterisation updates (e.g.
     data-driven z-score bounds).
     """
-
-    def _structured(self, array, names):
-        out = empty_structured_array(len(array), names=list(names))
-        for i, name in enumerate(names):
-            out[name] = array[:, i]
-        return out
-
-    def _refresh_group_affine_map(self):
-        """Backwards-compatible alias for :meth:`_refresh_group_coordinate_bridge`."""
-        self._refresh_group_coordinate_bridge()
 
     def _refresh_group_coordinate_bridge(self):
         """Recover the prime<->physical map and hand it to the flow.

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
 from copy import deepcopy
 
@@ -420,18 +419,6 @@ class MinLogQTruncation(BaseTruncationRule):
             len(log_q) - int(keep.sum()),
         )
         return get_subset_arrays(keep, x, log_q, z)
-
-
-def _accepts_keyword(fn, name):
-    """Whether ``fn`` takes the keyword argument ``name``."""
-    try:
-        params = inspect.signature(fn).parameters.values()
-    except (TypeError, ValueError):
-        return False
-    return any(
-        p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD
-        for p in params
-    )
 
 
 def _threshold_points(proposal):

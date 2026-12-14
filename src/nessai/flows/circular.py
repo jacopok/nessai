@@ -51,16 +51,6 @@ def _index(mask):
     return torch.as_tensor(np.flatnonzero(np.asarray(mask)), dtype=torch.long)
 
 
-def embed(x, circular):
-    """Replace each circular feature by its cosine and sine."""
-    if not circular.any():
-        return x
-    return torch.cat(
-        [x[:, ~circular], torch.cos(x[:, circular]), torch.sin(x[:, circular])],
-        dim=1,
-    )
-
-
 class CircularUniformNormal(Distribution):
     """Uniform on ``[-pi, pi)`` in the circular features, standard normal in
     the others.
